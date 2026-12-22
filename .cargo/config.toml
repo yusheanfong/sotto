@@ -1,0 +1,4 @@
+# Oldest macOS the app runs on. Without this it would only run on the
+# version it was built with.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.2"

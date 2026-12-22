@@ -1,0 +1,6 @@
+/.tools/
+/target/
+/models/
+/dist/
+/data/
+.DS_Store
