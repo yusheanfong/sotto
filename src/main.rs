@@ -43,7 +43,6 @@ pub struct App {
     escape: RefCell<Option<hotkey::Hotkey>>,
     /// Held right now; keeps an older result from hiding the live pill.
     recording: Cell<bool>,
-    asked_paste: Cell<bool>,
     download: RefCell<Option<String>>,
     download_error: RefCell<Option<String>>,
     last_text: RefCell<Option<String>>,
@@ -153,7 +152,7 @@ impl App {
         let note = match result {
             Ok(text) if text.is_empty() => Some("No speech heard"),
             Ok(text) => {
-                let pasting = self.config.borrow().auto_paste && paste::allowed(false);
+                let pasting = self.config.borrow().auto_paste && paste::allowed();
                 if pasting {
                     paste::paste(&format!("{text} "));
                 } else {
@@ -227,15 +226,10 @@ impl App {
         if !self.config.borrow().auto_paste {
             return ("Let go, then press ⌘V to paste your words.".into(), None);
         }
-        if !paste::allowed(false) {
-            let button = if self.asked_paste.get() {
-                "Open Settings"
-            } else {
-                "Allow"
-            };
+        if !paste::allowed() {
             return (
                 "Until you allow pasting, press ⌘V yourself.".into(),
-                Some(button),
+                Some("Allow"),
             );
         }
         (
@@ -315,15 +309,17 @@ impl App {
         });
     }
 
-    /// The first click shows Apple's prompt, which also puts Sotto in the list.
-    /// If that was dismissed, go straight to the list.
-    fn ask_to_paste(&self) {
-        if self.asked_paste.replace(true) {
+    fn ask_to_paste(&self, mtm: MainThreadMarker) {
+        if window::explain_pasting(mtm) {
+            paste::request();
             open_privacy("Privacy_Accessibility");
-        } else {
-            paste::allowed(true);
         }
-        self.refresh();
+    }
+
+    fn paste_failed(&self) {
+        if !self.recording.get() {
+            self.pill.message("Couldn't paste. Press ⌘V");
+        }
     }
 
     fn ask_for_mic(&self) {
@@ -489,7 +485,7 @@ define_class!(
                     audio::Permission::NotAsked => a.ask_for_mic(),
                     audio::Permission::Denied => open_privacy("Privacy_Microphone"),
                     audio::Permission::Granted if !a.model().ready() => a.start_download(),
-                    audio::Permission::Granted => a.ask_to_paste(),
+                    audio::Permission::Granted => a.ask_to_paste(self.mtm()),
                 }
             });
         }
@@ -609,21 +605,16 @@ fn main() {
     hotkey::listen(|e| on_main(move |a| a.key_event(e)));
 
     let config = store::load();
-    // Each model is checked once per launch. A bad one is replaced straight away.
-    let mut checked = None;
-    let check = move |path: &Path| {
-        if checked.as_deref() != Some(path) {
-            models::check(path).inspect_err(|e| {
-                eprintln!("speech model: {e}");
-                on_main(|a| {
-                    if !a.model().ready() {
-                        a.start_download();
-                    }
-                });
-            })?;
-            checked = Some(path.to_path_buf());
-        }
-        Ok(())
+    // A bad model is replaced straight away.
+    let check = |path: &Path| {
+        models::check(path).inspect_err(|e| {
+            eprintln!("speech model: {e}");
+            on_main(|a| {
+                if !a.model().ready() {
+                    a.start_download();
+                }
+            });
+        })
     };
     let speech = Arc::new(speech::Speech::new(
         models::find(&config.model).path(),
@@ -641,7 +632,6 @@ fn main() {
         speech,
         hotkey: RefCell::default(),
         recording: Cell::default(),
-        asked_paste: Cell::default(),
         hotkey_error: RefCell::default(),
         escape: RefCell::default(),
         download: RefCell::default(),

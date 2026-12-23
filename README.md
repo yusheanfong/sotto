@@ -19,10 +19,10 @@ Needs a Mac with Apple silicon (M1 or newer) and macOS 14.2 or later.
 
 - Change the shortcut in Settings. It needs Command, Option or Control, or can be an F-key.
 - Press Escape while holding to cancel.
-- **Paste for me** saves you the ⌘V. It's off by default because macOS only allows it together with a very broad permission, called System & App Protection Override or Accessibility depending on your version. An app with it can control your Mac and read your data, so only turn it on if you trust the copy of Sotto you have.
+- **Paste for me** saves you the ⌘V. It's off by default because macOS only allows it together with a very broad permission, called System & App Protection Override or Accessibility depending on your version. An app with it can control your Mac and read your data, so only turn it on if you trust the copy of Sotto you have. Sotto shows you the steps. If a paste doesn't work, your words stay on the clipboard.
 - Sotto only hears its own shortcut, never your other keys. Its only internet use is downloading the speech model.
 - **Copy Last Dictation** in the menu bar brings back your latest words.
-- Settings and models live in `~/Library/Application Support/Sotto`. If a folder called `Sotto Data` sits next to the app, everything stays in there instead. That only works outside Applications, and only if the folder is yours and nobody else can change it.
+- Settings and models live in `~/Library/Application Support/Sotto`. If a folder called `Sotto Data` sits next to the app, everything stays in there instead. That only works on your Mac's own drive, outside Applications, and only if the folder is yours, nobody else can change it and it has no links in it.
 
 ## Build
 

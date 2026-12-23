@@ -2,7 +2,10 @@
 use crate::{App, Delegate, models};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained, runtime::ProtocolObject, sel};
 use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{
+    NSArray, NSEdgeInsets, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect, NSSize,
+    NSString, ns_string,
+};
 
 const WIDTH: f64 = 520.0;
 
@@ -352,4 +355,30 @@ pub fn alert(message: &str, mtm: MainThreadMarker) {
     let alert = NSAlert::init(NSAlert::alloc(mtm));
     alert.setMessageText(&NSString::from_str(message));
     alert.runModal();
+}
+
+/// How to allow pasting on this version of macOS. True if the user wants to go there.
+pub fn explain_pasting(mtm: MainThreadMarker) -> bool {
+    let split = NSOperatingSystemVersion {
+        majorVersion: 27,
+        minorVersion: 3,
+        patchVersion: 0,
+    };
+    let steps = if NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(split) {
+        "1. Click + and pick Sotto.\n\
+         2. Click Override System Protections. Choose Apps isn't enough for pasting.\n\
+         3. Agree to each part, then click Allow System & App Protection Override.\n\
+         4. Quit Sotto and open it again.\n\n\
+         This lets Sotto control your Mac and read your data. Sotto only uses it to press ⌘V."
+    } else {
+        "1. Turn on Sotto in the list.\n\
+         2. Quit Sotto and open it again.\n\n\
+         This lets Sotto control your Mac. Sotto only uses it to press ⌘V."
+    };
+    let alert = NSAlert::init(NSAlert::alloc(mtm));
+    alert.setMessageText(ns_string!("Let Sotto paste for you"));
+    alert.setInformativeText(&NSString::from_str(steps));
+    alert.addButtonWithTitle(ns_string!("Open Settings"));
+    alert.addButtonWithTitle(ns_string!("Not Now"));
+    alert.runModal() == NSAlertFirstButtonReturn
 }

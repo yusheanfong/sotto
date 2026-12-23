@@ -1,5 +1,6 @@
 //! The speech models Sotto offers, and downloading them.
 use std::{
+    ffi::c_void,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -118,7 +119,7 @@ impl Model {
 }
 
 /// Whether a saved model is still the exact file we offer. A wrong one is
-/// deleted, so it isn't `ready` any more. Takes a second or two.
+/// deleted, so it isn't `ready` any more. Takes a moment.
 pub fn check(path: &Path) -> Result<(), String> {
     let model = MODELS
         .iter()
@@ -135,17 +136,36 @@ fn size_of(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
 
+/// CommonCrypto's CC_SHA256_CTX.
+#[repr(C)]
+struct Sha256([u32; 26]);
+
+unsafe extern "C" {
+    fn CC_SHA256_Init(state: *mut Sha256) -> i32;
+    fn CC_SHA256_Update(state: *mut Sha256, data: *const c_void, len: u32) -> i32;
+    fn CC_SHA256_Final(digest: *mut u8, state: *mut Sha256) -> i32;
+}
+
+/// Done in here, because a helper program could be made to lie about the result.
 fn sha256(path: &Path) -> Result<String, String> {
-    let out = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()
-        .map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .split(' ')
-        .next()
-        .unwrap_or("")
-        .to_string())
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut state = Sha256([0; 26]);
+    let mut digest = [0u8; 32];
+    // SAFETY: `state` and `digest` have the sizes CommonCrypto documents, and
+    // `n` never exceeds the buffer.
+    unsafe {
+        CC_SHA256_Init(&mut state);
+        loop {
+            let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            CC_SHA256_Update(&mut state, buffer.as_ptr().cast(), n as u32);
+        }
+        CC_SHA256_Final(digest.as_mut_ptr(), &mut state);
+    }
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -164,5 +184,17 @@ mod tests {
         assert!(check(&fake).is_err());
         assert!(!fake.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_fingerprint_is_real_sha256() {
+        let file = std::env::temp_dir().join(format!("sotto-sha-{}", std::process::id()));
+        fs::write(&file, "abc").unwrap();
+        // The published test value for "abc".
+        assert_eq!(
+            sha256(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        fs::remove_file(&file).unwrap();
     }
 }

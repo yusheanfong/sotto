@@ -41,7 +41,7 @@ pub fn data_dir() -> &'static PathBuf {
             .ok()
             .and_then(|exe| Some(exe.ancestors().nth(4)?.join("Sotto Data")));
         match beside_app {
-            Some(dir) if portable(&dir, Path::new("/Applications")) => dir,
+            Some(dir) if portable(&dir, &["/Applications", "/Volumes"].map(Path::new)) => dir,
             _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join("Library/Application Support/Sotto"),
         }
@@ -53,17 +53,30 @@ unsafe extern "C" {
 }
 
 /// Only a real folder that is ours alone counts, so nobody else on this Mac can
-/// feed Sotto their settings. Installed apps never use one.
-fn portable(dir: &Path, installed: &Path) -> bool {
+/// feed Sotto their settings. Installed apps never use one, and on other drives
+/// macOS usually says that everything is ours.
+fn portable(dir: &Path, never: &[&Path]) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
     };
     let ours = meta.is_dir() && meta.uid() == getuid() && meta.mode() & 0o022 == 0;
-    let ok = ours && !dir.starts_with(installed);
+    let ok = ours
+        && !never.iter().any(|n| dir.starts_with(n))
+        && !has_link(dir)
+        && !has_link(&dir.join("models"));
     if !ok {
         eprintln!("ignoring {}", dir.display());
     }
     ok
+}
+
+/// A link in there could make Sotto overwrite a file somewhere else.
+fn has_link(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|files| {
+        files
+            .flatten()
+            .any(|f| f.file_type().map_or(true, |t| t.is_symlink()))
+    })
 }
 
 pub fn load() -> Config {
@@ -97,17 +110,24 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let root = std::env::temp_dir().join(format!("sotto-portable-{}", std::process::id()));
         let (dir, link) = (root.join("Sotto Data"), root.join("link"));
-        let elsewhere = Path::new("/Applications");
+        let elsewhere: &[&Path] = &[Path::new("/Applications")];
         let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
         fs::create_dir_all(&dir).unwrap();
         symlink(&dir, &link).unwrap();
 
         mode(0o755);
         assert!(portable(&dir, elsewhere));
-        assert!(!portable(&dir, &root), "installed");
+        assert!(!portable(&dir, &[&root]), "installed");
         assert!(!portable(&link, elsewhere), "a link");
         assert!(!portable(Path::new("/usr"), elsewhere), "someone else's");
         assert!(!portable(&root.join("none"), elsewhere), "missing");
+        fs::create_dir(dir.join("models")).unwrap();
+        assert!(portable(&dir, elsewhere));
+        for name in ["settings.json.tmp", "models/x.part"] {
+            symlink("/tmp/elsewhere", dir.join(name)).unwrap();
+            assert!(!portable(&dir, elsewhere), "a link inside: {name}");
+            fs::remove_file(dir.join(name)).unwrap();
+        }
         mode(0o775);
         assert!(!portable(&dir, elsewhere), "group can write");
         mode(0o757);
