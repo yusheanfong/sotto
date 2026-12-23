@@ -9,6 +9,9 @@ WORK=target/package
 rm -rf "$APP" "$WORK" "dist/Sotto-$VERSION.dmg"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$WORK/Sotto.iconset" "$WORK/dmg"
 
+# The app is shared, so leave the builder's folder names out of it.
+export RUSTFLAGS="--remap-path-prefix=$PWD=." CFLAGS="-ffile-prefix-map=$PWD=."
+export CXXFLAGS="$CFLAGS" OBJCFLAGS="$CFLAGS"
 cargo build --release
 cp target/release/sotto "$APP/Contents/MacOS/sotto"
 

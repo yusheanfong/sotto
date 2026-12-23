@@ -21,6 +21,6 @@ serde_json = "1.0.157"
 transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal"] }
 
 [profile.release]
-lto = "thin"
+# No `lto`: it drops a function that the speech library needs on older macOS.
 codegen-units = 1
 strip = true
