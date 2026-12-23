@@ -2,6 +2,7 @@
 name = "sotto"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Hold a key, talk, and the words land at your cursor."
 
 [dependencies]

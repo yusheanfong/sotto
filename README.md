@@ -49,4 +49,6 @@ To ship without the macOS warning, join the Apple Developer Program, build with 
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which runs the speech models.
 - The speech models, which Sotto downloads and doesn't include: [Parakeet](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) by NVIDIA ([NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) by the Qwen team (Apache 2.0).
 
-Library licenses are in [LICENSES.md](LICENSES.md).
+## License
+
+[MIT](LICENSE). The libraries Sotto uses have their own licenses, listed in [LICENSES.md](LICENSES.md).
