@@ -72,9 +72,8 @@ impl Model {
             .map_err(|e| e.to_string())?;
         let mut have = size_of(&part);
         if have != self.size {
-            let mut file = fs::OpenOptions::new()
+            let mut file = crate::store::no_link()
                 .append(true)
-                .create(true)
                 .open(&part)
                 .map_err(|e| e.to_string())?;
             // macOS ships curl, so Sotto doesn't need its own network code. It

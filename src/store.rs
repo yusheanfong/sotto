@@ -3,7 +3,8 @@ use crate::hotkey::{Combo, OPTION};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::MetadataExt,
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -70,13 +71,24 @@ fn portable(dir: &Path, never: &[&Path]) -> bool {
     ok
 }
 
-/// A link in there could make Sotto overwrite a file somewhere else.
+/// A link in there could make Sotto overwrite a file somewhere else. If we can't
+/// look, assume there is one. A folder that doesn't exist yet is fine.
 fn has_link(dir: &Path) -> bool {
-    fs::read_dir(dir).is_ok_and(|files| {
-        files
-            .flatten()
-            .any(|f| f.file_type().map_or(true, |t| t.is_symlink()))
-    })
+    match fs::read_dir(dir) {
+        Ok(mut files) => files.any(|f| {
+            f.and_then(|f| f.file_type())
+                .map_or(true, |t| t.is_symlink())
+        }),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// For writing a file that must not be a link to another one.
+pub fn no_link() -> fs::OpenOptions {
+    const O_NOFOLLOW: i32 = 0x100;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).custom_flags(O_NOFOLLOW);
+    options
 }
 
 pub fn load() -> Config {
@@ -93,7 +105,8 @@ pub fn save(config: &Config) {
     let write = || -> std::io::Result<()> {
         fs::create_dir_all(data_dir())?;
         let tmp = data_dir().join("settings.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(config)?)?;
+        let mut file = no_link().write(true).truncate(true).open(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(config)?)?;
         fs::rename(tmp, data_dir().join("settings.json"))
     };
     if let Err(e) = write() {
@@ -128,10 +141,26 @@ mod tests {
             assert!(!portable(&dir, elsewhere), "a link inside: {name}");
             fs::remove_file(dir.join(name)).unwrap();
         }
+        mode(0o300);
+        assert!(!portable(&dir, elsewhere), "can't be looked into");
         mode(0o775);
         assert!(!portable(&dir, elsewhere), "group can write");
         mode(0o757);
         assert!(!portable(&dir, elsewhere), "everyone can write");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn writing_never_follows_a_link() {
+        let root = std::env::temp_dir().join(format!("sotto-link-{}", std::process::id()));
+        let (mine, link) = (root.join("mine"), root.join("link"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&mine, "keep").unwrap();
+        std::os::unix::fs::symlink(&mine, &link).unwrap();
+        assert!(no_link().write(true).truncate(true).open(&link).is_err());
+        assert!(no_link().append(true).open(&link).is_err());
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "keep");
+        assert!(no_link().append(true).open(root.join("new")).is_ok());
         fs::remove_dir_all(&root).unwrap();
     }
 
