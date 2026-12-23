@@ -4,13 +4,17 @@
 
 Hold Option+Space, talk, let go, press ⌘V.
 
-Everything runs on your Mac. Your voice is never sent anywhere.
+Push-to-talk dictation for macOS, written in Rust. Everything runs on your Mac. Your voice is never sent anywhere.
+
+**[Download the latest version](https://github.com/yusheanfong/sotto/releases/latest)**
+
+<img src="assets/settings.png" width="520" alt="Sotto's settings window, with the shortcut, microphone and speech model">
 
 ## Install
 
 Needs a Mac with Apple silicon (M1 or newer) and macOS 14.2 or later.
 
-1. Open `Sotto-0.1.0.dmg` and drag Sotto into Applications.
+1. [Download the DMG](https://github.com/yusheanfong/sotto/releases/latest), open it and drag Sotto into Applications.
 2. Open Sotto. macOS blocks it the first time, because this build isn't notarized by Apple. Go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway**.
 3. Allow the microphone. That's the only permission Sotto needs.
 4. Wait for the speech model to download once (731 MB).
@@ -26,9 +30,11 @@ Needs a Mac with Apple silicon (M1 or newer) and macOS 14.2 or later.
 
 ## Build
 
-Rust and all downloads stay inside this folder. Needs Xcode and CMake.
+Needs Xcode, CMake and [Rust](https://rustup.rs). `env.sh` keeps Rust and everything it downloads inside this folder, so run it before installing Rust if you want that.
 
 ```bash
+git clone https://github.com/yusheanfong/sotto.git
+cd sotto
 source env.sh
 cargo test
 scripts/package.sh     # makes dist/Sotto.app and the DMG
@@ -37,4 +43,10 @@ scripts/licenses.sh    # after changing dependencies
 
 To ship without the macOS warning, join the Apple Developer Program, build with `SIGN_ID="Developer ID Application: ..."`, and notarize the DMG.
 
-Speech runs on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Sotto was inspired by [Handy](https://github.com/cjpais/Handy). Library licenses are in [LICENSES.md](LICENSES.md).
+## Thanks
+
+- [Handy](https://github.com/cjpais/Handy), which inspired Sotto.
+- [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), which runs the speech models.
+- The speech models, which Sotto downloads and doesn't include: [Parakeet](https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf) by NVIDIA ([NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)) and [Qwen3-ASR](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) by the Qwen team (Apache 2.0).
+
+Library licenses are in [LICENSES.md](LICENSES.md).
