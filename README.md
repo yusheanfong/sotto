@@ -22,7 +22,7 @@ Needs a Mac with Apple silicon (M1 or newer) and macOS 14.2 or later.
 - **Paste for me** saves you the ⌘V. It's off by default because macOS only allows it together with a very broad permission, called System & App Protection Override or Accessibility depending on your version. An app with it can control your Mac and read your data, so only turn it on if you trust the copy of Sotto you have.
 - Sotto only hears its own shortcut, never your other keys. Its only internet use is downloading the speech model.
 - **Copy Last Dictation** in the menu bar brings back your latest words.
-- Settings and models live in `~/Library/Application Support/Sotto`. If a folder called `Sotto Data` sits next to the app, everything stays in there instead.
+- Settings and models live in `~/Library/Application Support/Sotto`. If a folder called `Sotto Data` sits next to the app, everything stays in there instead. That only works outside Applications, and only if the folder is yours and nobody else can change it.
 
 ## Build
 
@@ -35,6 +35,6 @@ scripts/package.sh     # makes dist/Sotto.app and the DMG
 scripts/licenses.sh    # after changing dependencies
 ```
 
-To ship without the macOS warning, join the Apple Developer Program, build with `SIGN_ID="Developer ID Application: ..."`, add the hardened runtime, and notarize the DMG.
+To ship without the macOS warning, join the Apple Developer Program, build with `SIGN_ID="Developer ID Application: ..."`, and notarize the DMG.
 
 Speech runs on [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Sotto was inspired by [Handy](https://github.com/cjpais/Handy). Library licenses are in [LICENSES.md](LICENSES.md).

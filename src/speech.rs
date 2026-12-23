@@ -19,6 +19,7 @@ enum Job {
     SetModel(PathBuf),
     Warm,
     Transcribe(Vec<f32>, Done),
+    Stop(Sender<()>),
 }
 
 /// Handle to the worker thread. The thread ends when this is dropped.
@@ -28,12 +29,16 @@ pub struct Speech {
 
 impl Speech {
     /// Starts the worker. The model isn't loaded until `warm` or `transcribe`.
-    pub fn new(model: PathBuf) -> Speech {
+    /// `check` runs on the worker before every load and can refuse the file.
+    pub fn new(
+        model: PathBuf,
+        check: impl FnMut(&Path) -> Result<(), String> + Send + 'static,
+    ) -> Speech {
         let (jobs, inbox) = mpsc::channel();
         // If the thread can't start, `inbox` is dropped and `transcribe` reports it.
         let _ = thread::Builder::new()
             .name("speech".into())
-            .spawn(move || work(model, inbox));
+            .spawn(move || work(model, check, inbox));
         Speech { jobs }
     }
 
@@ -45,6 +50,15 @@ impl Speech {
     /// Loads the model in the background if it isn't loaded yet.
     pub fn warm(&self) {
         let _ = self.jobs.send(Job::Warm);
+    }
+
+    /// Unloads the model and ends the worker, waiting for work already sent. Call it
+    /// before the app exits: the GPU code aborts if a model is still loaded then.
+    pub fn stop(&self) {
+        let (done, stopped) = mpsc::channel();
+        let _ = self.jobs.send(Job::Stop(done));
+        // Also returns if the worker is already gone, because `done` is dropped.
+        let _ = stopped.recv();
     }
 
     /// Turns 16 kHz mono samples into text. No speech gives an empty string.
@@ -61,7 +75,11 @@ impl Speech {
     }
 }
 
-fn work(mut model: PathBuf, inbox: Receiver<Job>) {
+fn work(
+    mut model: PathBuf,
+    mut check: impl FnMut(&Path) -> Result<(), String>,
+    inbox: Receiver<Job>,
+) {
     let mut session: Option<Session> = None;
     loop {
         let job = if session.is_some() {
@@ -76,9 +94,16 @@ fn work(mut model: PathBuf, inbox: Receiver<Job>) {
             }
             // A failed load is dropped here: `transcribe` tries again and reports it.
             Ok(Job::Warm) => {
-                let _ = loaded(&mut session, &model);
+                let _ = loaded(&mut session, &model, &mut check);
             }
-            Ok(Job::Transcribe(samples, done)) => done(transcribe(&mut session, &model, &samples)),
+            Ok(Job::Transcribe(samples, done)) => {
+                done(transcribe(&mut session, &model, &mut check, &samples))
+            }
+            Ok(Job::Stop(done)) => {
+                drop(session);
+                let _ = done.send(());
+                return;
+            }
             Err(RecvTimeoutError::Timeout) => session = None,
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -88,21 +113,27 @@ fn work(mut model: PathBuf, inbox: Receiver<Job>) {
 fn transcribe(
     session: &mut Option<Session>,
     model: &Path,
+    check: impl FnMut(&Path) -> Result<(), String>,
     samples: &[f32],
 ) -> Result<String, String> {
     // These models invent words for silence, so don't even ask.
     if !has_speech(samples) {
         return Ok(String::new());
     }
-    let transcript = loaded(session, model)?
+    let transcript = loaded(session, model, check)?
         .run(samples, &RunOptions::default())
         .map_err(|e| e.to_string())?;
     Ok(transcript.text.trim().to_owned())
 }
 
 /// The current session, loading the model first if needed.
-fn loaded<'a>(session: &'a mut Option<Session>, model: &Path) -> Result<&'a mut Session, String> {
+fn loaded<'a>(
+    session: &'a mut Option<Session>,
+    model: &Path,
+    mut check: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<&'a mut Session, String> {
     if session.is_none() {
+        check(model)?;
         let mut new = Model::load(model)
             .and_then(|m| m.session())
             .map_err(|e| e.to_string())?;
@@ -219,12 +250,33 @@ mod tests {
     fn a_bad_model_is_an_error_and_the_thread_survives() {
         let mut clip = noise(1.0, -62.0);
         add_syllable(&mut clip, 0.3, 0.3, -20.0);
-        let speech = Speech::new("no/such/model.gguf".into());
+        let speech = Speech::new("no/such/model.gguf".into(), |_| Ok(()));
         speech.warm();
         for _ in 0..2 {
             let (tx, rx) = mpsc::channel();
             speech.transcribe(clip.clone(), move |result| tx.send(result).unwrap());
             assert!(rx.recv().unwrap().is_err());
         }
+    }
+
+    #[test]
+    fn stopping_returns_and_later_calls_get_an_error() {
+        let speech = Speech::new("no/such/model.gguf".into(), |_| Ok(()));
+        speech.warm();
+        speech.stop();
+        speech.stop();
+        let (tx, rx) = mpsc::channel();
+        speech.transcribe(vec![], move |result| tx.send(result).unwrap());
+        assert!(rx.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_refused_model_is_not_loaded() {
+        let mut clip = noise(1.0, -62.0);
+        add_syllable(&mut clip, 0.3, 0.3, -20.0);
+        let speech = Speech::new("no/such/model.gguf".into(), |_| Err("refused".into()));
+        let (tx, rx) = mpsc::channel();
+        speech.transcribe(clip, move |result| tx.send(result).unwrap());
+        assert_eq!(rx.recv().unwrap(), Err("refused".into()));
     }
 }

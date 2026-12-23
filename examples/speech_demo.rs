@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         speech::has_speech(&samples)
     );
 
-    let speech = speech::Speech::new(model.into());
+    let speech = speech::Speech::new(model.into(), |_| Ok(()));
     speech.warm();
     // Jobs run in order and silence skips the model, so this returns once it's loaded.
     timed("load", &speech, &[]);

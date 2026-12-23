@@ -50,6 +50,7 @@ impl Model {
             .join(format!("{}.gguf", self.id))
     }
 
+    /// Only looks at the size, so it's quick. `check` looks at the contents.
     pub fn ready(&self) -> bool {
         size_of(&self.path()) == self.size
     }
@@ -116,6 +117,20 @@ impl Model {
     }
 }
 
+/// Whether a saved model is still the exact file we offer. A wrong one is
+/// deleted, so it isn't `ready` any more. Takes a second or two.
+pub fn check(path: &Path) -> Result<(), String> {
+    let model = MODELS
+        .iter()
+        .find(|m| path.file_stem().is_some_and(|name| name == m.id))
+        .ok_or("not one of Sotto's models")?;
+    if sha256(path)? == model.sha256 {
+        return Ok(());
+    }
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    Err("the saved model was changed or damaged".into())
+}
+
 fn size_of(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
@@ -131,4 +146,23 @@ fn sha256(path: &Path) -> Result<String, String> {
         .next()
         .unwrap_or("")
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fake_model_of_the_right_size_is_refused_and_deleted() {
+        let dir = std::env::temp_dir().join(format!("sotto-fake-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join(format!("{}.gguf", MODELS[0].id));
+        // All zeros, which takes no real disk space.
+        let file = fs::File::create(&fake).unwrap();
+        file.set_len(MODELS[0].size).unwrap();
+        assert_eq!(size_of(&fake), MODELS[0].size);
+        assert!(check(&fake).is_err());
+        assert!(!fake.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

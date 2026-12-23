@@ -39,7 +39,8 @@ P
 
 # "-" is a free, anonymous signature. SIGN_ID="Developer ID Application: ..."
 # is what a paid Apple account gives you.
-codesign --force --sign "${SIGN_ID:--}" "$APP"
+# The hardened runtime stops other programs loading code into Sotto to use its microphone access.
+codesign --force --options runtime --entitlements scripts/sotto.entitlements --sign "${SIGN_ID:--}" "$APP"
 codesign --verify --strict "$APP"
 
 cp -R "$APP" "$WORK/dmg/"

@@ -1,7 +1,12 @@
 //! Where Sotto keeps its files, and the saved settings.
 use crate::hotkey::{Combo, OPTION};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, sync::OnceLock};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -36,11 +41,29 @@ pub fn data_dir() -> &'static PathBuf {
             .ok()
             .and_then(|exe| Some(exe.ancestors().nth(4)?.join("Sotto Data")));
         match beside_app {
-            Some(dir) if dir.is_dir() => dir,
+            Some(dir) if portable(&dir, Path::new("/Applications")) => dir,
             _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join("Library/Application Support/Sotto"),
         }
     })
+}
+
+unsafe extern "C" {
+    safe fn getuid() -> u32;
+}
+
+/// Only a real folder that is ours alone counts, so nobody else on this Mac can
+/// feed Sotto their settings. Installed apps never use one.
+fn portable(dir: &Path, installed: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let ours = meta.is_dir() && meta.uid() == getuid() && meta.mode() & 0o022 == 0;
+    let ok = ours && !dir.starts_with(installed);
+    if !ok {
+        eprintln!("ignoring {}", dir.display());
+    }
+    ok
 }
 
 pub fn load() -> Config {
@@ -68,6 +91,29 @@ pub fn save(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_private_folder_outside_applications_is_portable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("sotto-portable-{}", std::process::id()));
+        let (dir, link) = (root.join("Sotto Data"), root.join("link"));
+        let elsewhere = Path::new("/Applications");
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        symlink(&dir, &link).unwrap();
+
+        mode(0o755);
+        assert!(portable(&dir, elsewhere));
+        assert!(!portable(&dir, &root), "installed");
+        assert!(!portable(&link, elsewhere), "a link");
+        assert!(!portable(Path::new("/usr"), elsewhere), "someone else's");
+        assert!(!portable(&root.join("none"), elsewhere), "missing");
+        mode(0o775);
+        assert!(!portable(&dir, elsewhere), "group can write");
+        mode(0o757);
+        assert!(!portable(&dir, elsewhere), "everyone can write");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn old_or_partial_settings_keep_defaults() {

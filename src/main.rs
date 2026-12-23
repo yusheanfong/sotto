@@ -25,6 +25,7 @@ use objc2_foundation::{
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use std::{
     cell::{Cell, OnceCell, RefCell},
+    path::Path,
     ptr::NonNull,
     sync::{Arc, mpsc},
     thread,
@@ -439,6 +440,11 @@ define_class!(
             });
         }
 
+        #[unsafe(method(applicationWillTerminate:))]
+        fn quitting(&self, _: &NSNotification) {
+            self.with(|a| a.speech.stop());
+        }
+
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopened(&self, _: &NSApplication, _: bool) -> bool {
             self.with(|a| a.open_window(self));
@@ -603,7 +609,26 @@ fn main() {
     hotkey::listen(|e| on_main(move |a| a.key_event(e)));
 
     let config = store::load();
-    let speech = Arc::new(speech::Speech::new(models::find(&config.model).path()));
+    // Each model is checked once per launch. A bad one is replaced straight away.
+    let mut checked = None;
+    let check = move |path: &Path| {
+        if checked.as_deref() != Some(path) {
+            models::check(path).inspect_err(|e| {
+                eprintln!("speech model: {e}");
+                on_main(|a| {
+                    if !a.model().ready() {
+                        a.start_download();
+                    }
+                });
+            })?;
+            checked = Some(path.to_path_buf());
+        }
+        Ok(())
+    };
+    let speech = Arc::new(speech::Speech::new(
+        models::find(&config.model).path(),
+        check,
+    ));
     let status_item =
         NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status_item.button(mtm) {
