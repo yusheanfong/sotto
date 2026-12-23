@@ -340,6 +340,7 @@ impl App {
             *self.window.borrow_mut() = Some(w);
         }
         self.refresh();
+        show_in_dock(true);
         if let Some(w) = self.window.borrow().as_ref() {
             w.front(mtm);
         }
@@ -394,6 +395,18 @@ fn combo_from(event: &NSEvent) -> hotkey::Combo {
 
 fn login_enabled() -> bool {
     unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
+}
+
+/// Sotto is only in the Dock and in Cmd+Tab while its window is open. The menu
+/// bar icon always stays.
+fn show_in_dock(show: bool) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).setActivationPolicy(if show {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        });
+    }
 }
 
 fn open_privacy(pane: &str) {
@@ -453,7 +466,10 @@ define_class!(
         fn closing(&self, _: &NSNotification) {
             self.with(App::end_capture);
             // Dropping it now would free the window while it is still closing.
-            on_main(|a| drop(a.window.take()));
+            on_main(|a| {
+                drop(a.window.take());
+                show_in_dock(false);
+            });
         }
     }
 
@@ -599,7 +615,7 @@ fn main() {
         return;
     };
     let ns_app = NSApplication::sharedApplication(mtm);
-    ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    show_in_dock(false);
 
     transcribe_cpp::disable_logging();
     hotkey::listen(|e| on_main(move |a| a.key_event(e)));
