@@ -1,5 +1,8 @@
+use block2::RcBlock;
+use objc2::runtime::Bool;
+use objc2_foundation::{NSRange, NSString, NSStringEnumerationOptions};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, ops::Range};
+use std::{cell::Cell, cmp::Reverse, ops::Range, ptr::NonNull, rc::Rc};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -7,15 +10,20 @@ pub struct Entry {
     pub to: String,
 }
 
-pub fn parse(lines: &str) -> Vec<Entry> {
+pub fn parse(lines: &str) -> Result<Vec<Entry>, usize> {
+    let entry = |line: &str| {
+        let (from, to) = line.split_once('=')?;
+        let (from, to) = (from.trim(), to.trim());
+        (!from.is_empty() && !to.is_empty()).then(|| Entry {
+            from: from.into(),
+            to: to.into(),
+        })
+    };
     lines
         .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(from, to)| Entry {
-            from: from.trim().into(),
-            to: to.trim().into(),
-        })
-        .filter(|e| !e.from.is_empty() && !e.to.is_empty())
+        .zip(1..)
+        .filter(|(line, _)| !line.trim().is_empty())
+        .map(|(line, number)| entry(line).ok_or(number))
         .collect()
 }
 
@@ -28,9 +36,23 @@ pub fn show(entries: &[Entry]) -> String {
 }
 
 pub fn fix_names(text: &str, dictionary: &[Entry]) -> String {
+    let names: Vec<Entry> = dictionary
+        .iter()
+        .map(|e| Entry {
+            from: e.to.clone(),
+            to: e.to.clone(),
+        })
+        .collect();
+    let written = matches(text, &names);
     let mut fixed = String::new();
     let mut done = 0;
     for (range, entry) in matches(text, dictionary) {
+        let part_of_a_name = written.iter().any(|(name, _)| {
+            name.len() > range.len() && name.start <= range.start && range.end <= name.end
+        });
+        if part_of_a_name {
+            continue;
+        }
         fixed.push_str(&text[done..range.start]);
         fixed.push_str(&entry.to);
         done = range.end;
@@ -76,6 +98,29 @@ pub fn hide_snippets(text: &str, snippets: &[Entry]) -> Hidden {
 }
 
 impl Hidden {
+    pub fn words_left(&self) -> usize {
+        let left = self
+            .saved
+            .iter()
+            .fold(self.text.clone(), |text, (marker, _)| {
+                text.replace(marker, " ")
+            });
+        let left = NSString::from_str(&left);
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        let add = RcBlock::new(
+            move |_: *mut NSString, _: NSRange, _: NSRange, _: NonNull<Bool>| {
+                counter.set(counter.get() + 1);
+            },
+        );
+        left.enumerateSubstringsInRange_options_usingBlock(
+            NSRange::new(0, left.length()),
+            NSStringEnumerationOptions::ByWords | NSStringEnumerationOptions::SubstringNotRequired,
+            &add,
+        );
+        count.get()
+    }
+
     pub fn fill(&self, text: &str) -> Option<String> {
         let mut spoken: Vec<&str> = markers(&self.text)
             .map(|range| &self.text[range])
@@ -164,10 +209,17 @@ mod tests {
     }
 
     #[test]
-    fn a_line_is_split_at_the_first_equals_sign_and_bad_lines_are_skipped() {
-        let entries = parse(" booking = https://x.test/?a=1 \nno sign\n= empty\nempty =\n\n");
+    fn a_line_is_split_at_the_first_equals_sign() {
+        let entries = parse("\n booking = https://x.test/?a=1 \n\n").unwrap();
         assert_eq!(entries, [entry("booking", "https://x.test/?a=1")]);
-        assert_eq!(parse(&show(&entries)), entries);
+        assert_eq!(parse(&show(&entries)), Ok(entries));
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_used_is_named_and_not_dropped() {
+        for bad in ["no sign", "= no phrase", "no text = "] {
+            assert_eq!(parse(&format!("a = b\n\n{bad}\nc = d")), Err(3), "{bad}");
+        }
     }
 
     #[test]
@@ -204,6 +256,27 @@ mod tests {
             entry("Claude", "wrong"),
         ];
         assert_eq!(fix_names("claude code", &dictionary), "Claude Code");
+    }
+
+    #[test]
+    fn fixing_names_twice_changes_nothing_more() {
+        let dictionary = [entry("claude", "Claude Code"), entry("code", "Code")];
+        let once = fix_names("ask claude, then code", &dictionary);
+        assert_eq!(once, "ask Claude Code, then Code");
+        assert_eq!(fix_names(&once, &dictionary), once);
+    }
+
+    #[test]
+    fn words_are_counted_without_snippets_and_in_chinese_too() {
+        let snippets = [entry("my link", "https://x.test")];
+        for (said, count) in [
+            ("My link.", 0),
+            ("Um, my link please!", 2),
+            ("Don't stop now", 3),
+        ] {
+            assert_eq!(hide_snippets(said, &snippets).words_left(), count, "{said}");
+        }
+        assert!(hide_snippets("今天天气很好", &[]).words_left() >= 3);
     }
 
     #[test]

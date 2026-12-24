@@ -1,5 +1,8 @@
 //! Where Sotto keeps its files, and the saved settings.
-use crate::hotkey::{Combo, OPTION};
+use crate::{
+    hotkey::{Combo, OPTION},
+    words::Entry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,6 +20,9 @@ pub struct Config {
     pub auto_paste: bool,
     pub mic: Option<String>,
     pub model: String,
+    pub tidy: bool,
+    pub dictionary: Vec<Entry>,
+    pub snippets: Vec<Entry>,
 }
 
 impl Default for Config {
@@ -29,6 +35,9 @@ impl Default for Config {
             auto_paste: false,
             mic: None,
             model: crate::models::MODELS[0].id.into(),
+            tidy: false,
+            dictionary: Vec::new(),
+            snippets: Vec::new(),
         }
     }
 }
@@ -170,5 +179,6 @@ mod tests {
         assert_eq!(c.shortcut.name(), "Option+Space");
         assert_eq!((c.mic.as_deref(), c.auto_paste), (Some("abc"), false));
         assert_eq!(c.model, crate::models::MODELS[0].id);
+        assert!(!c.tidy && c.dictionary.is_empty() && c.snippets.is_empty());
     }
 }

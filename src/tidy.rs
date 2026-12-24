@@ -1,3 +1,4 @@
+use crate::words::{self, Entry};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -7,6 +8,7 @@ use std::{
 
 const GROQ: &str = "https://api.groq.com/openai/v1/chat/completions";
 const LIMIT: Duration = Duration::from_secs(5);
+const WORTH_TIDYING: usize = 3;
 const INSTRUCTIONS: &str = "\
 The user message is dictated speech. Tidy it and return only the tidied text.
 - Remove filler words, false starts and repeats. Fix punctuation and capitals.
@@ -23,10 +25,57 @@ pub enum Problem {
     BadKey,
     Limit,
     Failed,
+    NoKey,
 }
 
-pub fn tidy(text: &str, key: &str, spellings: &[&str]) -> Result<String, Problem> {
-    ask(GROQ, LIMIT, text, key, spellings)
+impl Problem {
+    pub fn words(self) -> &'static str {
+        match self {
+            Problem::Offline | Problem::Slow | Problem::Failed => "No tidy",
+            Problem::BadKey => "No tidy: check your Groq key",
+            Problem::Limit => "No tidy: Groq limit reached",
+            Problem::NoKey => "No tidy: add your Groq key",
+        }
+    }
+}
+
+pub struct Polish {
+    pub dictionary: Vec<Entry>,
+    pub snippets: Vec<Entry>,
+    pub tidy: bool,
+    pub key: Option<String>,
+}
+
+impl Polish {
+    pub fn apply(&self, said: &str) -> (String, Option<Problem>) {
+        self.apply_with(said, |text| {
+            let key = self.key.as_ref().ok_or(Problem::NoKey)?;
+            let spellings: Vec<&str> = self.dictionary.iter().map(|e| e.to.as_str()).collect();
+            ask(GROQ, LIMIT, text, key, &spellings)
+        })
+    }
+
+    fn apply_with(
+        &self,
+        said: &str,
+        ask: impl FnOnce(&str) -> Result<String, Problem>,
+    ) -> (String, Option<Problem>) {
+        let fixed = words::fix_names(said, &self.dictionary);
+        let hidden = words::hide_snippets(&fixed, &self.snippets);
+        let mut problem = None;
+        if self.tidy && hidden.words_left() >= WORTH_TIDYING {
+            let tidied = ask(&hidden.text).and_then(|reply| {
+                hidden
+                    .fill(&words::fix_names(&reply, &self.dictionary))
+                    .ok_or(Problem::Failed)
+            });
+            match tidied {
+                Ok(tidied) => return (tidied, None),
+                Err(p) => problem = Some(p),
+            }
+        }
+        (hidden.fill(&hidden.text).unwrap_or(fixed), problem)
+    }
 }
 
 fn ask(
@@ -142,6 +191,64 @@ mod tests {
         sync::mpsc,
         thread,
     };
+
+    const SAID: &str = "um ask claude code to open my link today";
+    const UNTIDIED: &str = "um ask Claude Code to open https://secret.test today";
+
+    fn polish(tidy: bool) -> Polish {
+        let entry = |from: &str, to: &str| Entry {
+            from: from.into(),
+            to: to.into(),
+        };
+        Polish {
+            dictionary: vec![entry("claude code", "Claude Code")],
+            snippets: vec![entry("my link", "https://secret.test")],
+            tidy,
+            key: None,
+        }
+    }
+
+    #[test]
+    fn a_snippet_text_is_never_sent_and_is_in_the_result() {
+        let mut sent = String::new();
+        let result = polish(true).apply_with(SAID, |text| {
+            sent = text.into();
+            Ok("Ask claude code to open [[1]] today.".into())
+        });
+        assert_eq!(sent, "um ask Claude Code to open [[1]] today");
+        let tidied = "Ask Claude Code to open https://secret.test today.";
+        assert_eq!(result, (tidied.into(), None));
+    }
+
+    #[test]
+    fn a_failed_ask_or_a_lost_marker_gives_the_untidied_words_and_the_problem() {
+        for (reply, problem) in [
+            (Err(Problem::Offline), Problem::Offline),
+            (Ok("Ask Claude Code to open it.".into()), Problem::Failed),
+        ] {
+            let result = polish(true).apply_with(SAID, |_| reply);
+            assert_eq!(result, (UNTIDIED.into(), Some(problem)));
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_when_tidying_is_off_or_little_was_said() {
+        for (tidy, said, result) in [
+            (false, SAID, UNTIDIED),
+            (true, "Open my link!", "Open https://secret.test!"),
+            (true, "claude code", "Claude Code"),
+            (true, "", ""),
+        ] {
+            let got = polish(tidy).apply_with(said, |_| panic!("sent {said}"));
+            assert_eq!(got, (result.into(), None));
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_a_problem_and_no_words_are_lost() {
+        let result = polish(true).apply(SAID);
+        assert_eq!(result, (UNTIDIED.into(), Some(Problem::NoKey)));
+    }
 
     struct Received {
         headers: String,
