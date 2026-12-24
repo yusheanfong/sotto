@@ -40,6 +40,9 @@ const BAR_GAP: f64 = 4.0;
 const SHIFT_EVERY: f64 = 0.05;
 const MESSAGE_SECS: f64 = 1.4;
 
+const BORDER: u32 = 0x2b302e;
+const INK: u32 = 0xf4f7f5;
+
 const PANEL_WIDTH: f64 = 480.0;
 /// Room below the pill so its shadow is not cut off.
 const SHADOW_ROOM: f64 = 48.0;
@@ -281,7 +284,7 @@ impl Layers {
 
         let body = CALayer::new();
         body.setBackgroundColor(Some(&rgb(0x050606)));
-        body.setBorderColor(Some(&rgb(0x2b302e)));
+        body.setBorderColor(Some(&rgb(BORDER)));
         body.setBorderWidth(1.0);
         body.setCornerRadius(HEIGHT / 2.0);
         body.setShadowColor(Some(&rgb(0x000000)));
@@ -290,7 +293,7 @@ impl Layers {
         body.setShadowRadius(11.0); // CSS blur of 22px = 11 pt here
         root.addSublayer(&body);
 
-        let ink = rgb(0xf4f7f5);
+        let ink = rgb(INK);
         let stroke = |thickness: f64, x: f64| {
             let layer = CALayer::new();
             layer.setBackgroundColor(Some(&ink));
@@ -319,6 +322,13 @@ impl Layers {
             bars,
             text,
         }
+    }
+
+    fn outline(&self, hex: u32) {
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.body.setBorderColor(Some(&rgb(hex)));
+        CATransaction::commit();
     }
 
     fn draw(&self, m: &Motion) {
@@ -492,6 +502,7 @@ impl Stage {
     fn enter(&self, mode: Mode) {
         let s = self.ivars();
         self.place();
+        s.layers.outline(BORDER);
         let reduce = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
         {
             let mut motion = s.motion.borrow_mut();
@@ -591,6 +602,10 @@ impl Pill {
     /// Drops down in the listening state with an empty history.
     pub fn show(&self) {
         self.stage.enter(Mode::Listening);
+    }
+
+    pub fn hands_free(&self) {
+        self.stage.ivars().layers.outline(INK);
     }
 
     /// Voice level, 0..1.

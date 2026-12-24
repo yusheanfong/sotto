@@ -1,6 +1,6 @@
 //! Drives the pill with a fake voice, then exits by itself:
 //! `cargo run --example pill_demo -- <state> [seconds] [shot.png shot_time]`
-//! States: quiet, talking, writing, message, hidden, cycle, stress, focus.
+//! States: quiet, talking, handsfree, writing, message, hidden, cycle, stress, focus.
 //! The screenshot holds the pill's own window only, which needs no Screen Recording permission.
 
 #[path = "../src/pill.rs"]
@@ -84,6 +84,9 @@ fn main() {
     } else if state != "focus" {
         pill.show();
     }
+    if state == "handsfree" {
+        pill.hands_free();
+    }
     for window in app.windows() {
         println!("window {} {:?}", window.windowNumber(), window.frame());
     }
@@ -95,7 +98,7 @@ fn main() {
         let t = f64::from(n) * TICK;
         let at = |secs: f64| n == (secs / TICK).round() as u32;
         match state.as_str() {
-            "talking" => pill.set_level(voice(t)),
+            "talking" | "handsfree" => pill.set_level(voice(t)),
             "writing" if at(0.5) => pill.writing(),
             "message" if n > 0 && n.is_multiple_of(33) => pill.message("No speech heard"),
             "hidden" if at(0.5) => pill.hide(),
