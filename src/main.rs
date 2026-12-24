@@ -27,12 +27,12 @@ use objc2_foundation::{
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{OnceCell, RefCell},
     path::Path,
     ptr::NonNull,
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct App {
@@ -44,8 +44,7 @@ pub struct App {
     hotkey_error: RefCell<Option<String>>,
     /// Escape, taken only while recording.
     escape: RefCell<Option<hotkey::Hotkey>>,
-    /// Held right now; keeps an older result from hiding the live pill.
-    recording: Cell<bool>,
+    talk: RefCell<hotkey::Talk>,
     download: RefCell<Option<String>>,
     download_error: RefCell<Option<String>>,
     last_text: RefCell<Option<String>>,
@@ -59,7 +58,7 @@ const MAX_TAKE: Duration = Duration::from_secs(600);
 
 /// What the recorder thread is asked to do.
 enum Take {
-    Start(Option<String>),
+    Start(u32, Option<String>),
     Stop,
     Cancel,
 }
@@ -83,32 +82,40 @@ fn on_main_after(delay: Duration, f: impl FnOnce(&App) + Send + 'static) {
 fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut mic: Option<audio::Mic> = None;
+        let mut mic: Option<(u32, audio::Mic)> = None;
         loop {
             // If the key's release is ever missed, don't leave the microphone on.
             let take = match rx.recv_timeout(MAX_TAKE) {
                 Ok(take) => take,
-                Err(mpsc::RecvTimeoutError::Timeout) => Take::Stop,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some((take, _)) = mic {
+                        on_main(move |a| a.take_ended(take));
+                    }
+                    Take::Stop
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
             match take {
-                Take::Start(device) => {
+                Take::Start(take, device) => {
                     speech.warm();
                     let level = |v| on_main(move |a| a.pill.set_level(v));
-                    let fail = |_| on_main(|a| a.pill.message("Microphone stopped"));
+                    let fail = move |_| on_main(move |a| a.mic_lost(take));
                     match audio::Mic::start(device, level, fail) {
                         Ok(m) => {
-                            mic = Some(m);
-                            on_main(|a| a.pill.show());
+                            mic = Some((take, m));
+                            on_main(move |a| a.mic_opened(take));
                         }
                         Err(e) => {
                             eprintln!("microphone: {e}");
-                            on_main(|a| a.pill.message("Can't open the microphone"));
+                            on_main(move |a| {
+                                a.take_ended(take);
+                                a.pill.message("Can't open the microphone");
+                            });
                         }
                     }
                 }
                 Take::Stop => {
-                    let Some(m) = mic.take() else { continue };
+                    let Some((_, m)) = mic.take() else { continue };
                     on_main(|a| a.pill.writing());
                     match m.finish() {
                         Ok(samples) => {
@@ -118,8 +125,9 @@ fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
                     }
                 }
                 Take::Cancel => {
-                    drop(mic.take());
-                    on_main(|a| a.pill.hide());
+                    if mic.take().is_some() {
+                        on_main(|a| a.pill.hide());
+                    }
                 }
             }
         }
@@ -128,27 +136,69 @@ fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
 }
 
 impl App {
-    fn key_event(&self, event: hotkey::Event) {
-        let take = match event {
-            hotkey::Event::Start => {
+    fn key_event(&self, event: hotkey::Event, at: Instant) {
+        let action = self.talk.borrow_mut().on(event, at);
+        match action {
+            Some(hotkey::Action::Start(take)) => {
                 if let Some(problem) = self.not_ready() {
+                    self.talk.borrow_mut().ended(take);
                     self.pill.message(problem);
                     return;
                 }
-                self.recording.set(true);
-                *self.escape.borrow_mut() =
-                    hotkey::Hotkey::cancel(self.config.borrow().shortcut).ok();
-                Take::Start(self.config.borrow().mic.clone())
+                self.take_escape(self.config.borrow().shortcut.mods);
+                let mic = self.config.borrow().mic.clone();
+                let _ = self.recorder.send(Take::Start(take, mic));
             }
-            // Nothing was started if the app wasn't ready.
-            _ if !self.recording.replace(false) => return,
-            hotkey::Event::Stop => Take::Stop,
-            hotkey::Event::Cancel => Take::Cancel,
-        };
-        if !self.recording.get() {
+            Some(hotkey::Action::KeepOn) => {
+                self.take_escape(0);
+                self.pill.hands_free();
+            }
+            Some(hotkey::Action::Stop) => self.end_take(Take::Stop),
+            Some(hotkey::Action::Discard) => self.end_take(Take::Cancel),
+            None => {}
+        }
+    }
+
+    fn take_escape(&self, mods: u32) {
+        drop(self.escape.take());
+        *self.escape.borrow_mut() = hotkey::Hotkey::cancel(mods).ok();
+    }
+
+    fn end_take(&self, how: Take) {
+        drop(self.escape.take());
+        let _ = self.recorder.send(how);
+    }
+
+    fn take_ended(&self, take: u32) {
+        self.talk.borrow_mut().ended(take);
+        if !self.recording() {
             drop(self.escape.take());
         }
-        let _ = self.recorder.send(take);
+    }
+
+    fn mic_opened(&self, take: u32) {
+        let talk = self.talk.borrow();
+        if talk.is_live(take) {
+            self.pill.show();
+            if talk.hands_free() {
+                self.pill.hands_free();
+            }
+        }
+    }
+
+    fn mic_lost(&self, take: u32) {
+        if !self.talk.borrow().is_live(take) {
+            return;
+        }
+        let action = self.talk.borrow_mut().mic_lost(take);
+        match action {
+            Some(_) => self.end_take(Take::Stop),
+            None => self.pill.message("Microphone stopped"),
+        }
+    }
+
+    fn recording(&self) -> bool {
+        self.talk.borrow().recording()
     }
 
     fn finished(&self, result: Result<String, String>) {
@@ -170,7 +220,7 @@ impl App {
                 Some("Something went wrong")
             }
         };
-        if self.recording.get() {
+        if self.recording() {
             return;
         }
         match note {
@@ -320,7 +370,7 @@ impl App {
     }
 
     fn paste_failed(&self) {
-        if !self.recording.get() {
+        if !self.recording() {
             self.pill.message("Couldn't paste. Press ⌘V");
         }
     }
@@ -621,7 +671,10 @@ fn main() {
     show_in_dock(false);
 
     transcribe_cpp::disable_logging();
-    hotkey::listen(|e| on_main(move |a| a.key_event(e)));
+    hotkey::listen(|e| {
+        let at = Instant::now();
+        on_main(move |a| a.key_event(e, at))
+    });
 
     let config = store::load();
     // A bad model is replaced straight away.
@@ -650,7 +703,7 @@ fn main() {
         recorder: recorder(speech.clone()),
         speech,
         hotkey: RefCell::default(),
-        recording: Cell::default(),
+        talk: RefCell::default(),
         hotkey_error: RefCell::default(),
         escape: RefCell::default(),
         download: RefCell::default(),

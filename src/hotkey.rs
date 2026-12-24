@@ -4,7 +4,12 @@
 //! sees any other key, so it needs no permission for this.
 
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, ffi::c_void, ptr::null_mut};
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 
 /// A key plus the modifiers held with it (Carbon's bits, see the constants below).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,9 +133,105 @@ const RELEASED: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
-    Start,
-    Stop,
+    Press,
+    Release,
     Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Start(u32),
+    KeepOn,
+    Stop,
+    Discard,
+}
+
+const TAP: Duration = Duration::from_millis(300);
+const DOUBLE_TAP_GAP: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Default)]
+enum State {
+    #[default]
+    Idle,
+    Held {
+        since: Instant,
+        second_tap: bool,
+    },
+    Tapped {
+        at: Instant,
+    },
+    HandsFree,
+}
+
+#[derive(Default)]
+pub struct Talk {
+    state: State,
+    take: u32,
+}
+
+impl Talk {
+    pub fn on(&mut self, event: Event, now: Instant) -> Option<Action> {
+        let (state, action) = match (event, self.state) {
+            (Event::Press, State::HandsFree) => (State::Idle, Action::Stop),
+            (Event::Press, State::Idle | State::Tapped { .. }) => {
+                self.take += 1;
+                let second_tap = match self.state {
+                    State::Tapped { at } => now.duration_since(at) <= DOUBLE_TAP_GAP,
+                    _ => false,
+                };
+                let since = now;
+                (State::Held { since, second_tap }, Action::Start(self.take))
+            }
+            (Event::Release, State::Held { since, second_tap }) => {
+                if now.duration_since(since) >= TAP {
+                    (State::Idle, Action::Stop)
+                } else if second_tap {
+                    (State::HandsFree, Action::KeepOn)
+                } else {
+                    (State::Tapped { at: now }, Action::Discard)
+                }
+            }
+            (Event::Cancel, State::Held { .. } | State::HandsFree) => {
+                (State::Idle, Action::Discard)
+            }
+            _ => return None,
+        };
+        self.state = state;
+        Some(action)
+    }
+
+    pub fn ended(&mut self, take: u32) {
+        if take == self.take {
+            self.state = State::Idle;
+        }
+    }
+
+    pub fn mic_lost(&mut self, take: u32) -> Option<Action> {
+        match &mut self.state {
+            _ if take != self.take => None,
+            State::HandsFree => {
+                self.state = State::Idle;
+                Some(Action::Stop)
+            }
+            State::Held { second_tap, .. } => {
+                *second_tap = false;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub fn recording(&self) -> bool {
+        self.hands_free() || matches!(self.state, State::Held { .. })
+    }
+
+    pub fn hands_free(&self) -> bool {
+        matches!(self.state, State::HandsFree)
+    }
+
+    pub fn is_live(&self, take: u32) -> bool {
+        take == self.take && self.recording()
+    }
 }
 
 const TALK: u32 = 1;
@@ -155,8 +256,8 @@ unsafe extern "C" fn handle(_: *mut c_void, event: *mut c_void, _: *mut c_void) 
     };
     let event = match (id.id, kind) {
         _ if status != 0 => return status,
-        (TALK, PRESSED) => Event::Start,
-        (TALK, RELEASED) => Event::Stop,
+        (TALK, PRESSED) => Event::Press,
+        (TALK, RELEASED) => Event::Release,
         (CANCEL, PRESSED) => Event::Cancel,
         _ => return 0,
     };
@@ -203,16 +304,10 @@ impl Hotkey {
         Self::register(combo, TALK)
     }
 
-    /// Escape, only taken while recording. The talk shortcut's modifiers are
-    /// still held then, so they have to be part of it.
-    pub fn cancel(talk: Combo) -> Result<Hotkey, String> {
-        Self::register(
-            Combo {
-                key: ESCAPE,
-                mods: talk.mods,
-            },
-            CANCEL,
-        )
+    /// Escape, only taken while recording. Modifiers held at that moment
+    /// have to be part of it.
+    pub fn cancel(mods: u32) -> Result<Hotkey, String> {
+        Self::register(Combo { key: ESCAPE, mods }, CANCEL)
     }
 
     fn register(combo: Combo, id: u32) -> Result<Hotkey, String> {
@@ -295,6 +390,149 @@ mod tests {
         assert!(Combo { key: 96, mods: 0 }.is_safe());
     }
 
+    struct Finger {
+        talk: Talk,
+        began: Instant,
+    }
+
+    impl Finger {
+        fn new() -> Finger {
+            Finger {
+                talk: Talk::default(),
+                began: Instant::now(),
+            }
+        }
+
+        fn does(&mut self, event: Event, at_ms: u64) -> Option<Action> {
+            self.talk
+                .on(event, self.began + Duration::from_millis(at_ms))
+        }
+
+        fn press(&mut self, at_ms: u64) -> Option<Action> {
+            self.does(Event::Press, at_ms)
+        }
+
+        fn release(&mut self, at_ms: u64) -> Option<Action> {
+            self.does(Event::Release, at_ms)
+        }
+
+        fn double_tapped() -> Finger {
+            let mut finger = Finger::new();
+            assert_eq!(finger.press(0), Some(Action::Start(1)));
+            assert_eq!(finger.release(299), Some(Action::Discard));
+            assert!(!finger.talk.recording());
+            assert_eq!(finger.press(799), Some(Action::Start(2)));
+            assert_eq!(finger.release(900), Some(Action::KeepOn));
+            assert!(finger.talk.recording());
+            finger
+        }
+    }
+
+    #[test]
+    fn a_hold_records_until_release() {
+        let mut finger = Finger::new();
+        assert_eq!(finger.press(0), Some(Action::Start(1)));
+        assert!(finger.talk.recording());
+        assert_eq!(finger.release(300), Some(Action::Stop));
+        assert!(!finger.talk.recording());
+        assert_eq!(finger.press(400), Some(Action::Start(2)));
+        assert_eq!(finger.release(500), Some(Action::Discard));
+    }
+
+    #[test]
+    fn a_double_tap_keeps_recording_until_the_next_press() {
+        let mut finger = Finger::double_tapped();
+        assert_eq!(finger.press(60_000), Some(Action::Stop));
+        assert!(!finger.talk.recording());
+        assert_eq!(finger.release(60_100), None);
+        assert_eq!(finger.press(60_200), Some(Action::Start(3)));
+        assert_eq!(finger.release(60_300), Some(Action::Discard));
+    }
+
+    #[test]
+    fn a_tap_then_a_hold_ends_on_release() {
+        let mut finger = Finger::new();
+        finger.press(0);
+        finger.release(100);
+        assert_eq!(finger.press(300), Some(Action::Start(2)));
+        assert_eq!(finger.release(600), Some(Action::Stop));
+        assert!(!finger.talk.recording());
+    }
+
+    #[test]
+    fn a_slow_double_tap_is_two_single_taps() {
+        let mut finger = Finger::new();
+        finger.press(0);
+        finger.release(100);
+        assert_eq!(finger.press(601), Some(Action::Start(2)));
+        assert_eq!(finger.release(700), Some(Action::Discard));
+        assert!(!finger.talk.recording());
+    }
+
+    #[test]
+    fn escape_cancels_a_hold_and_hands_free() {
+        let mut held = Finger::new();
+        held.press(0);
+        assert_eq!(held.does(Event::Cancel, 100), Some(Action::Discard));
+        assert_eq!(held.release(150), None);
+        assert_eq!(held.press(200), Some(Action::Start(2)));
+        assert_eq!(held.release(250), Some(Action::Discard));
+
+        let mut hands_free = Finger::double_tapped();
+        assert_eq!(hands_free.does(Event::Cancel, 5_000), Some(Action::Discard));
+        assert!(!hands_free.talk.recording());
+        assert_eq!(hands_free.press(5_100), Some(Action::Start(3)));
+    }
+
+    #[test]
+    fn after_a_take_ends_by_itself_the_next_press_starts_a_new_one() {
+        let mut hands_free = Finger::double_tapped();
+        hands_free.talk.ended(2);
+        assert!(!hands_free.talk.recording());
+        assert_eq!(hands_free.press(700_000), Some(Action::Start(3)));
+
+        let mut held = Finger::new();
+        held.press(0);
+        held.talk.ended(1);
+        assert!(!held.talk.recording());
+        assert_eq!(held.release(601_000), None);
+        assert_eq!(held.press(601_100), Some(Action::Start(2)));
+        assert_eq!(held.release(602_000), Some(Action::Stop));
+    }
+
+    #[test]
+    fn a_late_notice_leaves_a_newer_take_alone() {
+        let mut finger = Finger::double_tapped();
+        finger.talk.ended(1);
+        assert_eq!(finger.talk.mic_lost(1), None);
+        assert!(!finger.talk.is_live(1));
+        assert!(finger.talk.is_live(2));
+        assert_eq!(finger.press(5_000), Some(Action::Stop));
+    }
+
+    #[test]
+    fn a_lost_microphone_ends_hands_free_but_not_a_hold() {
+        let mut hands_free = Finger::double_tapped();
+        assert_eq!(hands_free.talk.mic_lost(2), Some(Action::Stop));
+        assert!(!hands_free.talk.recording());
+
+        let mut held = Finger::new();
+        held.press(0);
+        assert_eq!(held.talk.mic_lost(1), None);
+        assert_eq!(held.release(2_000), Some(Action::Stop));
+    }
+
+    #[test]
+    fn a_microphone_lost_during_the_second_tap_never_goes_hands_free() {
+        let mut finger = Finger::new();
+        finger.press(0);
+        finger.release(100);
+        finger.press(200);
+        assert_eq!(finger.talk.mic_lost(2), None);
+        assert_eq!(finger.release(300), Some(Action::Discard));
+        assert!(!finger.talk.recording());
+    }
+
     unsafe extern "C" {
         fn CreateEvent(
             allocator: *const c_void,
@@ -321,7 +559,7 @@ mod tests {
     static CARBON: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn real_shortcut_events_become_start_stop_and_cancel() {
+    fn real_shortcut_events_become_press_release_and_cancel() {
         let _turn = CARBON.lock();
         listen(|e| SEEN.with_borrow_mut(|s| s.push(e)));
         for (id, kind) in [
@@ -352,7 +590,7 @@ mod tests {
                 ReleaseEvent(event);
             }
         }
-        assert_eq!(SEEN.take(), [Event::Start, Event::Stop, Event::Cancel]);
+        assert_eq!(SEEN.take(), [Event::Press, Event::Release, Event::Cancel]);
     }
 
     #[test]
