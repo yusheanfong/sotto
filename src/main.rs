@@ -51,6 +51,8 @@ pub struct App {
     being_written: Cell<u32>,
     key: RefCell<Option<String>>,
     polish: Arc<Mutex<tidy::Polish>>,
+    asking: Arc<tidy::Asking>,
+    written: mpsc::Receiver<Written>,
     keychain: DispatchRetained<DispatchQueue>,
     window: RefCell<Option<window::Window>>,
     capture: RefCell<Option<Retained<AnyObject>>>,
@@ -59,12 +61,14 @@ pub struct App {
 }
 
 const MAX_TAKE: Duration = Duration::from_secs(600);
+const MIC_CLOSES: Duration = Duration::from_secs(1);
 
 /// What the recorder thread is asked to do.
 enum Take {
     Start(u32, Option<String>),
     Stop,
     Cancel,
+    Quit(mpsc::Sender<()>),
 }
 
 enum Fix {
@@ -86,6 +90,8 @@ impl Fix {
     }
 }
 
+type Written = Result<(String, Option<tidy::Problem>), String>;
+
 thread_local!(static APP: OnceCell<App> = const { OnceCell::new() });
 
 /// Runs `f` with the app on the main thread, in the order sent.
@@ -102,7 +108,12 @@ fn on_main_after(delay: Duration, f: impl FnOnce(&App) + Send + 'static) {
 
 /// Opening a microphone can take a moment, so it never happens on the main
 /// thread. One thread also keeps start and stop in order.
-fn recorder(speech: Arc<speech::Speech>, polish: Arc<Mutex<tidy::Polish>>) -> mpsc::Sender<Take> {
+fn recorder(
+    speech: Arc<speech::Speech>,
+    polish: Arc<Mutex<tidy::Polish>>,
+    asking: Arc<tidy::Asking>,
+    written: mpsc::Sender<Written>,
+) -> mpsc::Sender<Take> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut mic: Option<(u32, audio::Mic)> = None;
@@ -139,7 +150,12 @@ fn recorder(speech: Arc<speech::Speech>, polish: Arc<Mutex<tidy::Polish>>) -> mp
                 }
                 Take::Stop => {
                     let Some((_, m)) = mic.take() else { continue };
-                    let polish = polish.clone();
+                    let (polish, asking) = (polish.clone(), asking.clone());
+                    let written = written.clone();
+                    let finished = move |result| {
+                        let _ = written.send(result);
+                        on_main(App::finished);
+                    };
                     on_main(|a| {
                         a.being_written.set(a.being_written.get() + 1);
                         a.pill.writing();
@@ -147,16 +163,18 @@ fn recorder(speech: Arc<speech::Speech>, polish: Arc<Mutex<tidy::Polish>>) -> mp
                     match m.finish() {
                         Ok(samples) => speech.transcribe(samples, move |said| {
                             let polish = latest(&polish).clone();
-                            let result = said.map(|said| polish.apply(&said));
-                            on_main(move |a| a.finished(result));
+                            finished(said.map(|said| polish.apply(&said, &asking)));
                         }),
-                        Err(e) => on_main(move |a| a.finished(Err(e))),
+                        Err(e) => finished(Err(e)),
                     }
                 }
                 Take::Cancel => {
                     if mic.take().is_some() {
                         on_main(App::rest_pill);
                     }
+                }
+                Take::Quit(ready) => {
+                    let _ = ready.send(());
                 }
             }
         }
@@ -238,7 +256,10 @@ impl App {
         }
     }
 
-    fn finished(&self, result: Result<(String, Option<tidy::Problem>), String>) {
+    fn finished(&self) {
+        let Ok(result) = self.written.try_recv() else {
+            return;
+        };
         self.being_written.set(self.being_written.get() - 1);
         let note = match result {
             Ok((text, _)) if text.is_empty() => Some("No speech heard".into()),
@@ -264,6 +285,18 @@ impl App {
         match note {
             Some(note) => self.pill.message(&note),
             None => self.rest_pill(),
+        }
+    }
+
+    fn quit(&self) {
+        self.asking.stop();
+        let (tell, ready) = mpsc::channel();
+        let _ = self.recorder.send(Take::Quit(tell));
+        let _ = ready.recv_timeout(MIC_CLOSES);
+        self.speech.stop();
+        let text = all_words(self.written.try_iter());
+        if !text.is_empty() {
+            paste::copy(&text);
         }
     }
 
@@ -526,6 +559,15 @@ fn note(problem: Option<tidy::Problem>, pasting: bool) -> Option<String> {
     }
 }
 
+fn all_words(written: impl Iterator<Item = Written>) -> String {
+    let words: Vec<String> = written
+        .flatten()
+        .map(|(text, _)| text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    words.join(" ")
+}
+
 fn alert_soon(message: String) {
     let show = RcBlock::new(move || {
         if let Some(mtm) = MainThreadMarker::new() {
@@ -635,7 +677,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn quitting(&self, _: &NSNotification) {
-            self.with(|a| a.speech.stop());
+            self.with(App::quit);
         }
 
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
@@ -855,10 +897,17 @@ fn main() {
         button.setImage(window::menu_icon().as_deref());
     }
     let polish = Arc::default();
+    let asking = Arc::default();
+    let (tell, written) = mpsc::channel();
     let app = App {
         config: RefCell::new(config),
         pill: pill::Pill::new(mtm),
-        recorder: recorder(speech.clone(), Arc::clone(&polish)),
+        recorder: recorder(
+            speech.clone(),
+            Arc::clone(&polish),
+            Arc::clone(&asking),
+            tell,
+        ),
         speech,
         hotkey: RefCell::default(),
         talk: RefCell::default(),
@@ -870,6 +919,8 @@ fn main() {
         being_written: Cell::default(),
         key: RefCell::default(),
         polish,
+        asking,
+        written,
         keychain: DispatchQueue::new("Sotto keychain", DispatchQueueAttr::SERIAL),
         window: RefCell::default(),
         capture: RefCell::default(),
@@ -921,6 +972,18 @@ fn main() {
 mod tests {
     use super::*;
     use tidy::Problem;
+
+    #[test]
+    fn every_dictation_still_waiting_is_kept_when_quitting() {
+        let waiting = [
+            Ok(("First one.".into(), None)),
+            Err("no model".into()),
+            Ok((String::new(), None)),
+            Ok(("Second one.".into(), Some(tidy::Problem::Failed))),
+        ];
+        assert_eq!(all_words(waiting.into_iter()), "First one. Second one.");
+        assert_eq!(all_words([].into_iter()), "");
+    }
 
     #[test]
     fn the_pill_says_why_words_are_untidied_and_when_to_paste() {
