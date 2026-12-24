@@ -8,6 +8,8 @@ use objc2_foundation::{
 };
 
 const WIDTH: f64 = 520.0;
+const DIALOG_WIDTH: f64 = 340.0;
+const LINES_HEIGHT: f64 = 160.0;
 
 pub struct Window {
     window: Retained<NSWindow>,
@@ -16,6 +18,8 @@ pub struct Window {
     fix: Retained<NSButton>,
     key: Retained<NSButton>,
     paste: Retained<NSSwitch>,
+    tidy: Retained<NSSwitch>,
+    groq_key: Retained<NSButton>,
     mic: Retained<NSPopUpButton>,
     model: Retained<NSPopUpButton>,
     login: Retained<NSSwitch>,
@@ -139,6 +143,27 @@ impl Window {
             sel!(keyClicked:),
         );
 
+        let labelled = |title: &NSString, label: &NSString, action| {
+            let button = button(title, action);
+            button.setAccessibilityLabel(Some(label));
+            button
+        };
+        let groq_key = labelled(
+            ns_string!("Add…"),
+            ns_string!("Groq key"),
+            sel!(groqKeyClicked:),
+        );
+        let dictionary = labelled(
+            ns_string!("Edit…"),
+            ns_string!("Dictionary"),
+            sel!(dictionaryClicked:),
+        );
+        let snippets = labelled(
+            ns_string!("Edit…"),
+            ns_string!("Snippets"),
+            sel!(snippetsClicked:),
+        );
+
         let popup = |label: &NSString, action| {
             let popup = NSPopUpButton::initWithFrame_pullsDown(
                 NSPopUpButton::alloc(mtm),
@@ -171,6 +196,7 @@ impl Window {
             switch
         };
         let paste = switch(ns_string!("Paste for me"), sel!(pasteChanged:));
+        let tidy = switch(ns_string!("Tidy my words"), sel!(tidyChanged:));
         let login = switch(ns_string!("Open at login"), sel!(loginChanged:));
 
         let words = stack(
@@ -193,11 +219,45 @@ impl Window {
 
         let keys = group(
             &[
-                row("Shortcut", Some("Hold it while you talk"), &key, mtm),
+                row(
+                    "Shortcut",
+                    Some("Hold it while you talk, or double-tap to go hands-free"),
+                    &key,
+                    mtm,
+                ),
                 row(
                     "Paste for me",
                     Some("Needs a permission that lets Sotto control your Mac"),
                     &paste,
+                    mtm,
+                ),
+            ],
+            mtm,
+        );
+        let wording = group(
+            &[
+                row(
+                    "Tidy my words",
+                    Some("Sends your words to Groq, never your voice"),
+                    &tidy,
+                    mtm,
+                ),
+                row(
+                    "Groq key",
+                    Some("Kept in this Mac's Keychain"),
+                    &groq_key,
+                    mtm,
+                ),
+                row(
+                    "Dictionary",
+                    Some("Fixes names, like Claude Code"),
+                    &dictionary,
+                    mtm,
+                ),
+                row(
+                    "Snippets",
+                    Some("Say a short phrase, get a saved text"),
+                    &snippets,
                     mtm,
                 ),
             ],
@@ -208,7 +268,7 @@ impl Window {
                 row("Microphone", None, &mic, mtm),
                 row(
                     "Speech model",
-                    Some("Runs on this Mac, nothing is sent away"),
+                    Some("Your voice never leaves this Mac"),
                     &model,
                     mtm,
                 ),
@@ -218,7 +278,7 @@ impl Window {
         );
 
         let page = stack(
-            &[&header, &keys, &voice],
+            &[&header, &keys, &wording, &voice],
             NSUserInterfaceLayoutOrientation::Vertical,
             12.0,
             mtm,
@@ -229,7 +289,7 @@ impl Window {
             bottom: 16.0,
             right: 16.0,
         });
-        for part in [&header, &keys, &voice] {
+        for part in [&header, &keys, &wording, &voice] {
             part.widthAnchor()
                 .constraintEqualToConstant(WIDTH - 32.0)
                 .setActive(true);
@@ -267,6 +327,8 @@ impl Window {
             fix,
             key,
             paste,
+            tidy,
+            groq_key,
             mic,
             model,
             login,
@@ -313,6 +375,12 @@ impl Window {
             }
         };
         self.paste.setState(state(config.auto_paste));
+        self.tidy.setState(state(config.tidy));
+        self.groq_key.setTitle(if app.key.borrow().is_some() {
+            ns_string!("Change…")
+        } else {
+            ns_string!("Add…")
+        });
         let index = models::MODELS
             .iter()
             .position(|m| m.id == models::find(&config.model).id);
@@ -322,7 +390,8 @@ impl Window {
         let (message, fix) = app.status();
         self.status.setStringValue(&NSString::from_str(&message));
         self.fix.setHidden(fix.is_none());
-        self.fix.setTitle(&NSString::from_str(fix.unwrap_or("")));
+        self.fix
+            .setTitle(&NSString::from_str(fix.map_or("", |f| f.label())));
     }
 
     fn fill_mics(&self, app: &App) {
@@ -355,6 +424,55 @@ pub fn alert(message: &str, mtm: MainThreadMarker) {
     let alert = NSAlert::init(NSAlert::alloc(mtm));
     alert.setMessageText(&NSString::from_str(message));
     alert.runModal();
+}
+
+fn edit_dialog(title: &str, steps: &str, control: &NSView, focus: &NSView) -> bool {
+    let mtm = control.mtm();
+    let alert = NSAlert::init(NSAlert::alloc(mtm));
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(steps));
+    alert.addButtonWithTitle(ns_string!("Save"));
+    alert.addButtonWithTitle(ns_string!("Cancel"));
+    alert.setAccessoryView(Some(control));
+    alert.window().setInitialFirstResponder(Some(focus));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+pub fn ask_key(mtm: MainThreadMarker) -> Option<String> {
+    let field = NSSecureTextField::new(mtm);
+    field.setAccessibilityLabel(Some(ns_string!("Groq key")));
+    field.setFrameSize(NSSize::new(DIALOG_WIDTH, field.fittingSize().height));
+    edit_dialog(
+        "Groq key",
+        "Get a free key at console.groq.com/keys. It is kept in this Mac's Keychain. \
+         Save it empty to remove the key.",
+        &field,
+        &field,
+    )
+    .then(|| field.stringValue().to_string())
+}
+
+pub fn edit_lines(name: &str, title: &str, lines: &str, mtm: MainThreadMarker) -> Option<String> {
+    let scroll = NSTextView::scrollableTextView(mtm);
+    let text = scroll.documentView()?.downcast::<NSTextView>().ok()?;
+    text.setRichText(false);
+    text.setAllowsUndo(true);
+    text.setAutomaticQuoteSubstitutionEnabled(false);
+    text.setAutomaticDashSubstitutionEnabled(false);
+    text.setAutomaticTextReplacementEnabled(false);
+    text.setAutomaticSpellingCorrectionEnabled(false);
+    text.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+    text.setString(&NSString::from_str(lines));
+    text.setAccessibilityLabel(Some(&NSString::from_str(name)));
+    scroll.setBorderType(NSBorderType::BezelBorder);
+    scroll.setFrameSize(NSSize::new(DIALOG_WIDTH, LINES_HEIGHT));
+    edit_dialog(
+        title,
+        "One entry per line: what you say = what you get",
+        &scroll,
+        &text,
+    )
+    .then(|| text.string().to_string())
 }
 
 /// How to allow pasting on this version of macOS. True if the user wants to go there.

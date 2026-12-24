@@ -4,7 +4,7 @@
 
 Hold Option+Space, talk, let go, press ⌘V.
 
-Push-to-talk dictation for macOS, written in Rust. Everything runs on your Mac. Your voice is never sent anywhere.
+Push-to-talk dictation for macOS, written in Rust. Your voice is turned into text on your Mac and is never sent anywhere. If you turn on tidying, the written words go to Groq. It's off by default.
 
 **[Download the latest version](https://github.com/yusheanfong/sotto/releases/latest)**
 
@@ -22,10 +22,13 @@ Needs a Mac with Apple silicon (M1 or newer) and macOS 14.2 or later.
 ## Good to know
 
 - Change the shortcut in Settings. It needs Command, Option or Control, or can be an F-key.
-- Press Escape while holding to cancel.
+- Double-tap the shortcut to talk hands-free. Press it once to stop.
+- Press Escape to cancel.
+- **Dictionary** fixes the spelling of names, and **Snippets** turn a short phrase into a longer saved text. Both work without internet.
+- **Tidy my words** removes "um", keeps only your corrections and makes lists. It needs your own [Groq key](https://console.groq.com/keys), which Sotto keeps in your Mac's Keychain. Groq gets the written words and the spellings in your dictionary, never your voice or your snippets' saved texts. Dictations under three words aren't sent. If tidying doesn't work, you get your words as they were and Sotto says "No tidy".
 - Close the window and Sotto keeps running in the menu bar, out of the Dock and ⌘Tab. Open Settings from its menu bar icon.
 - **Paste for me** saves you the ⌘V. It's off by default because macOS only allows it together with a very broad permission, called System & App Protection Override or Accessibility depending on your version. An app with it can control your Mac and read your data, so only turn it on if you trust the copy of Sotto you have. Sotto shows you the steps. If a paste doesn't work, your words stay on the clipboard.
-- Sotto only hears its own shortcut, never your other keys. Its only internet use is downloading the speech model.
+- Sotto only hears its own shortcut, never your other keys. It uses the internet only to download the speech model and, if you turn it on, to tidy your words.
 - **Copy Last Dictation** in the menu bar brings back your latest words.
 - Settings and models live in `~/Library/Application Support/Sotto`. If a folder called `Sotto Data` sits next to the app, everything stays in there instead. That only works on your Mac's own drive, outside Applications, and only if the folder is yours, nobody else can change it and it has no links in it.
 

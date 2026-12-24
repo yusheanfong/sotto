@@ -4,3 +4,7 @@
 /dist/
 /data/
 .DS_Store
+
+# ContextForge — local working docs, not part of the project
+/CLAUDE.md
+/doc/

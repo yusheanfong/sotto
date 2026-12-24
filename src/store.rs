@@ -1,5 +1,8 @@
 //! Where Sotto keeps its files, and the saved settings.
-use crate::hotkey::{Combo, OPTION};
+use crate::{
+    hotkey::{Combo, OPTION},
+    words::Entry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,6 +20,9 @@ pub struct Config {
     pub auto_paste: bool,
     pub mic: Option<String>,
     pub model: String,
+    pub tidy: bool,
+    pub dictionary: Vec<Entry>,
+    pub snippets: Vec<Entry>,
 }
 
 impl Default for Config {
@@ -29,6 +35,9 @@ impl Default for Config {
             auto_paste: false,
             mic: None,
             model: crate::models::MODELS[0].id.into(),
+            tidy: false,
+            dictionary: Vec::new(),
+            snippets: Vec::new(),
         }
     }
 }
@@ -92,11 +101,19 @@ pub fn no_link() -> fs::OpenOptions {
 }
 
 pub fn load() -> Config {
-    let Ok(text) = fs::read_to_string(data_dir().join("settings.json")) else {
+    load_from(data_dir())
+}
+
+fn load_from(dir: &Path) -> Config {
+    let file = dir.join("settings.json");
+    let Ok(text) = fs::read(&file) else {
         return Config::default();
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
+    serde_json::from_slice(&text).unwrap_or_else(|e| {
         eprintln!("settings.json is unreadable, using defaults: {e}");
+        if let Err(e) = fs::rename(&file, dir.join("settings.unreadable.json")) {
+            eprintln!("could not keep the unreadable settings: {e}");
+        }
         Config::default()
     })
 }
@@ -165,10 +182,27 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("sotto-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for broken in [
+            br#"{"snippets":[{"from":"my link"}]}"#.as_slice(),
+            b"\xff\xfe{\0}\0",
+        ] {
+            fs::write(dir.join("settings.json"), broken).unwrap();
+            assert!(load_from(&dir).snippets.is_empty());
+            let kept = fs::read(dir.join("settings.unreadable.json"));
+            assert_eq!(kept.ok().as_deref(), Some(broken));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn old_or_partial_settings_keep_defaults() {
         let c: Config = serde_json::from_str(r#"{"mic":"abc","hold_ms":300}"#).unwrap();
         assert_eq!(c.shortcut.name(), "Option+Space");
         assert_eq!((c.mic.as_deref(), c.auto_paste), (Some("abc"), false));
         assert_eq!(c.model, crate::models::MODELS[0].id);
+        assert!(!c.tidy && c.dictionary.is_empty() && c.snippets.is_empty());
     }
 }
