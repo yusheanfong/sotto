@@ -1062,6 +1062,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-quartz-core",
+ "objc2-security",
  "objc2-service-management",
  "serde",
  "serde_json",
