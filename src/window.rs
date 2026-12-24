@@ -268,7 +268,7 @@ impl Window {
                 row("Microphone", None, &mic, mtm),
                 row(
                     "Speech model",
-                    Some("Runs on this Mac, your voice is never sent"),
+                    Some("Your voice never leaves this Mac"),
                     &model,
                     mtm,
                 ),
