@@ -7,6 +7,7 @@ mod pill;
 mod speech;
 mod store;
 mod window;
+mod words;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
