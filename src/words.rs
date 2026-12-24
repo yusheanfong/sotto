@@ -50,7 +50,9 @@ pub fn fix_names(text: &str, dictionary: &[Entry]) -> String {
         let part_of_a_name = written.iter().any(|(name, _)| {
             name.len() > range.len() && name.start <= range.start && range.end <= name.end
         });
-        if part_of_a_name {
+        let part_of_a_marker =
+            markers(text).any(|marker| marker.start <= range.start && range.end <= marker.end);
+        if part_of_a_name || part_of_a_marker {
             continue;
         }
         fixed.push_str(&text[done..range.start]);

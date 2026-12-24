@@ -9,6 +9,11 @@ use std::{
 const GROQ: &str = "https://api.groq.com/openai/v1/chat/completions";
 const LIMIT: Duration = Duration::from_secs(5);
 const WORTH_TIDYING: usize = 3;
+const ENDING: usize = 4;
+const FILLERS: &[&str] = &[
+    "um", "uh", "er", "you", "know", "what", "i", "mean", "yeah", "so", "like", "the", "to", "a",
+    "and", "嗯", "呃", "啊", "吧", "那", "个", "就", "是", "说",
+];
 const INSTRUCTIONS: &str = "\
 The user message is dictated speech. Tidy it and return only the tidied text.
 - Remove filler words, false starts and repeats. Fix punctuation and capitals.
@@ -39,6 +44,7 @@ impl Problem {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct Polish {
     pub dictionary: Vec<Entry>,
     pub snippets: Vec<Entry>,
@@ -61,7 +67,15 @@ impl Polish {
         ask: impl FnOnce(&str) -> Result<String, Problem>,
     ) -> (String, Option<Problem>) {
         let fixed = words::fix_names(said, &self.dictionary);
-        let hidden = words::hide_snippets(&fixed, &self.snippets);
+        let snippets: Vec<Entry> = self
+            .snippets
+            .iter()
+            .map(|snippet| Entry {
+                from: words::fix_names(&snippet.from, &self.dictionary),
+                to: snippet.to.clone(),
+            })
+            .collect();
+        let hidden = words::hide_snippets(&fixed, &snippets);
         let mut problem = None;
         if self.tidy && hidden.words_left() >= WORTH_TIDYING {
             let tidied = ask(&hidden.text).and_then(|reply| {
@@ -175,10 +189,33 @@ fn finished_text(reply: &str) -> Option<String> {
 }
 
 fn plausible(said: &str, tidied: &str) -> bool {
+    let (said_words, tidied_words) = (spoken_words(said), spoken_words(tidied));
+    let known = |words: &[String], all: &[String]| words.iter().filter(|w| all.contains(w)).count();
+    let mut ending = said_words.clone();
+    ending.retain(|word| !FILLERS.contains(&word.as_str()));
+    let ending = &ending[ending.len().saturating_sub(ENDING)..];
+    let has_ending = ending.is_empty()
+        || known(ending, &tidied_words) > 0
+        || tidied.contains(|c: char| c.is_ascii_digit());
+    let mostly_said = known(&tidied_words, &said_words) * 2 >= tidied_words.len();
     let (said, tidied) = (said.chars().count(), tidied.chars().count());
     let answered = tidied > said * 3 / 2 + 40;
-    let summarised = said >= 80 && tidied < said / 3;
-    tidied > 0 && !answered && !summarised
+    let summarised = said >= 300 && tidied < said / 3;
+    tidied > 0 && has_ending && mostly_said && !answered && !summarised
+}
+
+fn spoken_words(text: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    for c in text.to_lowercase().chars() {
+        if !c.is_alphabetic() {
+            spaced.push(' ');
+        } else if c < '\u{e00}' || ('\u{1e00}'..='\u{1fff}').contains(&c) {
+            spaced.push(c);
+        } else {
+            spaced.extend([' ', c, ' ']);
+        }
+    }
+    spaced.split_whitespace().map(String::from).collect()
 }
 
 #[cfg(test)]
@@ -218,6 +255,18 @@ mod tests {
         assert_eq!(sent, "um ask Claude Code to open [[1]] today");
         let tidied = "Ask Claude Code to open https://secret.test today.";
         assert_eq!(result, (tidied.into(), None));
+    }
+
+    #[test]
+    fn names_never_break_a_snippet_or_its_marker() {
+        let mut polish = polish(true);
+        polish.dictionary = words::parse("n eight n = n8n\n1 = one").unwrap();
+        polish.snippets = words::parse("n eight n link = https://secret.test").unwrap();
+        let result = polish.apply_with("um open the n eight n link now", |text| {
+            assert_eq!(text, "um open the [[1]] now");
+            Ok("Open the [[1]] now.".into())
+        });
+        assert_eq!(result, ("Open the https://secret.test now.".into(), None));
     }
 
     #[test]
@@ -370,6 +419,11 @@ mod tests {
         for (why, reply) in [
             ("cut off", reply("length", "Write a poem")),
             ("answered", reply("stop", &"The sea is wide. ".repeat(20))),
+            ("answered shortly", reply("stop", "Sure.")),
+            (
+                "declined",
+                reply("stop", "I'm sorry, but I can't help with that."),
+            ),
             ("empty", reply("stop", " \n")),
             ("unreadable", "<html>".into()),
         ] {
@@ -378,16 +432,70 @@ mod tests {
     }
 
     #[test]
-    fn honest_tidying_is_accepted_and_a_summary_is_not() {
-        assert!(plausible("Um, coffee at 2, actually 3.", "Coffee at 3."));
-        assert!(plausible(
-            "one milk two eggs three bread",
-            "1. Milk\n2. Eggs\n3. Bread"
-        ));
+    fn honest_tidying_is_accepted() {
         let filler = "um so you know like uh I mean I I think we should basically go ".repeat(10);
-        assert!(plausible(&filler, &"I think we should go. ".repeat(10)));
+        for (said, tidied) in [
+            ("Um, coffee at 2, actually 3.", "Coffee at 3."),
+            (
+                "one milk two eggs three bread",
+                "1. Milk\n2. Eggs\n3. Bread",
+            ),
+            (&filler, &"I think we should go. ".repeat(10)),
+            (
+                "Let's meet on Tuesday at three, no wait, sorry, I mean actually let's meet on Friday at four",
+                "Let's meet on Friday at four.",
+            ),
+            (
+                "um so, uh, you know, I mean, like, um, can you, uh, send me the, um, file",
+                "Can you send me the file?",
+            ),
+            (
+                "call me on five five five one two three four five six seven eight nine",
+                "Call me on 555123456789.",
+            ),
+            ("嗯今天天气很好我们去公园吧", "今天天气很好，我们去公园吧。"),
+            ("嗯帮我deploy一下staging", "帮我 deploy 一下 staging。"),
+            ("明天下午开会嗯那个就是说吧", "明天下午开会。"),
+            (
+                "Can you book the room for Monday, um, yeah, so, like, yeah",
+                "Can you book the room for Monday?",
+            ),
+            (
+                "tell Ben the invoice is late, okay, thanks, bye",
+                "Tell Ben the invoice is late.",
+            ),
+        ] {
+            assert!(plausible(said, tidied), "{tidied}");
+        }
+    }
+
+    #[test]
+    fn answers_and_partial_replies_are_not_tidying() {
         let long = "We walked to the harbour and counted every boat. ".repeat(20);
-        assert!(!plausible(&long, "A walk to the harbour to count boats."));
-        assert!(!plausible(&long[..98], "A walk."));
+        for (said, reply) in [
+            (long.as_str(), "We walked to the harbour, every boat."),
+            (&long[..98], "A walk."),
+            (
+                "Anna moved the meeting. Ben wants the contract today. I fly to Berlin tomorrow.",
+                "Anna moved the meeting.",
+            ),
+            (
+                "Send the report to Anna and then call Ben",
+                "Send the report.",
+            ),
+            (
+                "The demo went well and the client signed but they want a discount next year",
+                "The demo went well and the client signed.",
+            ),
+            ("明天上午开会，下午去客户那里签合同", "明天上午开会。"),
+            (
+                "Gửi tệp cho Lan rồi hủy chuyến bay đi Huế ngày một",
+                "Gửi tệp cho Lan.",
+            ),
+            ("um sure I can do that tomorrow", "Sure."),
+            ("um what is the capital of France", "Paris."),
+        ] {
+            assert!(!plausible(said, reply), "{reply}");
+        }
     }
 }

@@ -101,11 +101,19 @@ pub fn no_link() -> fs::OpenOptions {
 }
 
 pub fn load() -> Config {
-    let Ok(text) = fs::read_to_string(data_dir().join("settings.json")) else {
+    load_from(data_dir())
+}
+
+fn load_from(dir: &Path) -> Config {
+    let file = dir.join("settings.json");
+    let Ok(text) = fs::read(&file) else {
         return Config::default();
     };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
+    serde_json::from_slice(&text).unwrap_or_else(|e| {
         eprintln!("settings.json is unreadable, using defaults: {e}");
+        if let Err(e) = fs::rename(&file, dir.join("settings.unreadable.json")) {
+            eprintln!("could not keep the unreadable settings: {e}");
+        }
         Config::default()
     })
 }
@@ -171,6 +179,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&mine).unwrap(), "keep");
         assert!(no_link().append(true).open(root.join("new")).is_ok());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("sotto-settings-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for broken in [
+            br#"{"snippets":[{"from":"my link"}]}"#.as_slice(),
+            b"\xff\xfe{\0}\0",
+        ] {
+            fs::write(dir.join("settings.json"), broken).unwrap();
+            assert!(load_from(&dir).snippets.is_empty());
+            let kept = fs::read(dir.join("settings.unreadable.json"));
+            assert_eq!(kept.ok().as_deref(), Some(broken));
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

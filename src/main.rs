@@ -30,7 +30,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     path::Path,
     ptr::NonNull,
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -50,6 +50,7 @@ pub struct App {
     last_text: RefCell<Option<String>>,
     being_written: Cell<u32>,
     key: RefCell<Option<String>>,
+    polish: Arc<Mutex<tidy::Polish>>,
     keychain: DispatchRetained<DispatchQueue>,
     window: RefCell<Option<window::Window>>,
     capture: RefCell<Option<Retained<AnyObject>>>,
@@ -61,7 +62,7 @@ const MAX_TAKE: Duration = Duration::from_secs(600);
 
 /// What the recorder thread is asked to do.
 enum Take {
-    Start(u32, Option<String>, tidy::Polish),
+    Start(u32, Option<String>),
     Stop,
     Cancel,
 }
@@ -101,16 +102,16 @@ fn on_main_after(delay: Duration, f: impl FnOnce(&App) + Send + 'static) {
 
 /// Opening a microphone can take a moment, so it never happens on the main
 /// thread. One thread also keeps start and stop in order.
-fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
+fn recorder(speech: Arc<speech::Speech>, polish: Arc<Mutex<tidy::Polish>>) -> mpsc::Sender<Take> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut mic: Option<(u32, audio::Mic, tidy::Polish)> = None;
+        let mut mic: Option<(u32, audio::Mic)> = None;
         loop {
             // If the key's release is ever missed, don't leave the microphone on.
             let take = match rx.recv_timeout(MAX_TAKE) {
                 Ok(take) => take,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some((take, ..)) = mic {
+                    if let Some((take, _)) = mic {
                         on_main(move |a| a.take_ended(take));
                     }
                     Take::Stop
@@ -118,13 +119,13 @@ fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
             match take {
-                Take::Start(take, device, polish) => {
+                Take::Start(take, device) => {
                     speech.warm();
                     let level = |v| on_main(move |a| a.pill.set_level(v));
                     let fail = move |_| on_main(move |a| a.mic_lost(take));
                     match audio::Mic::start(device, level, fail) {
                         Ok(m) => {
-                            mic = Some((take, m, polish));
+                            mic = Some((take, m));
                             on_main(move |a| a.mic_opened(take));
                         }
                         Err(e) => {
@@ -137,15 +138,15 @@ fn recorder(speech: Arc<speech::Speech>) -> mpsc::Sender<Take> {
                     }
                 }
                 Take::Stop => {
-                    let Some((_, m, polish)) = mic.take() else {
-                        continue;
-                    };
+                    let Some((_, m)) = mic.take() else { continue };
+                    let polish = polish.clone();
                     on_main(|a| {
                         a.being_written.set(a.being_written.get() + 1);
                         a.pill.writing();
                     });
                     match m.finish() {
                         Ok(samples) => speech.transcribe(samples, move |said| {
+                            let polish = latest(&polish).clone();
                             let result = said.map(|said| polish.apply(&said));
                             on_main(move |a| a.finished(result));
                         }),
@@ -174,15 +175,8 @@ impl App {
                     return;
                 }
                 self.take_escape(self.config.borrow().shortcut.mods);
-                let config = self.config.borrow();
-                let polish = tidy::Polish {
-                    dictionary: config.dictionary.clone(),
-                    snippets: config.snippets.clone(),
-                    tidy: config.tidy,
-                    key: self.key.borrow().clone(),
-                };
-                let start = Take::Start(take, config.mic.clone(), polish);
-                let _ = self.recorder.send(start);
+                let mic = self.config.borrow().mic.clone();
+                let _ = self.recorder.send(Take::Start(take, mic));
             }
             Some(hotkey::Action::KeepOn) => {
                 self.take_escape(0);
@@ -366,6 +360,23 @@ impl App {
     fn change(&self, edit: impl FnOnce(&mut store::Config)) {
         edit(&mut self.config.borrow_mut());
         store::save(&self.config.borrow());
+        self.share_polish();
+        self.refresh();
+    }
+
+    fn share_polish(&self) {
+        let config = self.config.borrow();
+        *latest(&self.polish) = tidy::Polish {
+            dictionary: config.dictionary.clone(),
+            snippets: config.snippets.clone(),
+            tidy: config.tidy,
+            key: self.key.borrow().clone(),
+        };
+    }
+
+    fn set_key(&self, key: Option<String>) {
+        *self.key.borrow_mut() = key;
+        self.share_polish();
         self.refresh();
     }
 
@@ -415,10 +426,7 @@ impl App {
     fn load_key(&self) {
         self.keychain.exec_async(|| {
             let Some(key) = key::load() else { return };
-            on_main(|a| {
-                *a.key.borrow_mut() = Some(key);
-                a.refresh();
-            });
+            on_main(|a| a.set_key(Some(key)));
         });
     }
 
@@ -431,10 +439,7 @@ impl App {
         self.keychain.exec_async(move || {
             let saved = key::save(&key);
             on_main(move |a| match saved {
-                Ok(()) => {
-                    *a.key.borrow_mut() = Some(key).filter(|key| !key.is_empty());
-                    a.refresh();
-                }
+                Ok(()) => a.set_key(Some(key).filter(|key| !key.is_empty())),
                 Err(e) => alert_soon(e),
             });
         });
@@ -506,6 +511,10 @@ impl App {
         self.set_hotkey();
         self.refresh();
     }
+}
+
+fn latest(polish: &Mutex<tidy::Polish>) -> MutexGuard<'_, tidy::Polish> {
+    polish.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn note(problem: Option<tidy::Problem>, pasting: bool) -> Option<String> {
@@ -603,6 +612,7 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn launched(&self, _: &NSNotification) {
             self.with(|a| {
+                a.share_polish();
                 a.set_hotkey();
                 a.refresh();
                 if a.model().ready() {
@@ -844,10 +854,11 @@ fn main() {
     if let Some(button) = status_item.button(mtm) {
         button.setImage(window::menu_icon().as_deref());
     }
+    let polish = Arc::default();
     let app = App {
         config: RefCell::new(config),
         pill: pill::Pill::new(mtm),
-        recorder: recorder(speech.clone()),
+        recorder: recorder(speech.clone(), Arc::clone(&polish)),
         speech,
         hotkey: RefCell::default(),
         talk: RefCell::default(),
@@ -858,6 +869,7 @@ fn main() {
         last_text: RefCell::default(),
         being_written: Cell::default(),
         key: RefCell::default(),
+        polish,
         keychain: DispatchQueue::new("Sotto keychain", DispatchQueueAttr::SERIAL),
         window: RefCell::default(),
         capture: RefCell::default(),
