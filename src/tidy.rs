@@ -1,8 +1,9 @@
 use crate::words::{self, Entry};
 use serde_json::{Value, json};
 use std::{
-    io::Write,
-    process::{Command, Stdio},
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -53,11 +54,11 @@ pub struct Polish {
 }
 
 impl Polish {
-    pub fn apply(&self, said: &str) -> (String, Option<Problem>) {
+    pub fn apply(&self, said: &str, asking: &Asking) -> (String, Option<Problem>) {
         self.apply_with(said, |text| {
             let key = self.key.as_ref().ok_or(Problem::NoKey)?;
             let spellings: Vec<&str> = self.dictionary.iter().map(|e| e.to.as_str()).collect();
-            ask(GROQ, LIMIT, text, key, &spellings)
+            ask(GROQ, LIMIT, text, key, &spellings, asking)
         })
     }
 
@@ -92,12 +93,36 @@ impl Polish {
     }
 }
 
+#[derive(Default)]
+pub struct Asking(Mutex<Call>);
+
+#[derive(Default)]
+struct Call {
+    stopped: bool,
+    curl: Option<Child>,
+}
+
+impl Asking {
+    pub fn stop(&self) {
+        let mut call = self.call();
+        call.stopped = true;
+        if let Some(curl) = &mut call.curl {
+            let _ = curl.kill();
+        }
+    }
+
+    fn call(&self) -> MutexGuard<'_, Call> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 fn ask(
     address: &str,
     limit: Duration,
     text: &str,
     key: &str,
     spellings: &[&str],
+    asking: &Asking,
 ) -> Result<String, Problem> {
     let body = request(text, spellings).to_string();
     let config = [
@@ -112,6 +137,10 @@ fn ask(
         eprintln!("tidy: {e}");
         Problem::Failed
     };
+    let mut call = asking.call();
+    if call.stopped {
+        return Err(Problem::Failed);
+    }
     let mut curl = Command::new("/usr/bin/curl")
         .args(["-q", "-s"])
         .args(["--max-time", &limit.as_secs_f32().to_string()])
@@ -121,22 +150,25 @@ fn ask(
         .stderr(Stdio::null())
         .spawn()
         .map_err(failed)?;
-    let sent = curl
-        .stdin
-        .take()
-        .map_or(Ok(()), |mut to| to.write_all(config.as_bytes()));
-    let output = curl.wait_with_output().map_err(failed)?;
-    sent.map_err(failed)?;
-    match output.status.code() {
+    let (to, from) = (curl.stdin.take(), curl.stdout.take());
+    call.curl = Some(curl);
+    drop(call);
+    let sent = to.map_or(Ok(()), |mut to| to.write_all(config.as_bytes()));
+    let mut answer = Vec::new();
+    let read = from.map_or(Ok(0), |mut from| from.read_to_end(&mut answer));
+    let curl = asking.call().curl.take();
+    let status = curl.ok_or(Problem::Failed)?.wait().map_err(failed)?;
+    sent.and(read).map_err(failed)?;
+    match status.code() {
         Some(0) => {}
         Some(5 | 6 | 7 | 35) => return Err(Problem::Offline),
         Some(28) => return Err(Problem::Slow),
         _ => {
-            eprintln!("tidy: curl stopped, {}", output.status);
+            eprintln!("tidy: curl stopped, {status}");
             return Err(Problem::Failed);
         }
     }
-    let answer = String::from_utf8(output.stdout).map_err(|_| Problem::Failed)?;
+    let answer = String::from_utf8(answer).map_err(|_| Problem::Failed)?;
     let (reply, status) = answer.rsplit_once('\n').ok_or(Problem::Failed)?;
     match status {
         "200" => {}
@@ -227,6 +259,7 @@ mod tests {
         process::Command,
         sync::mpsc,
         thread,
+        time::Instant,
     };
 
     const SAID: &str = "um ask claude code to open my link today";
@@ -295,7 +328,7 @@ mod tests {
 
     #[test]
     fn a_missing_key_is_a_problem_and_no_words_are_lost() {
-        let result = polish(true).apply(SAID);
+        let result = polish(true).apply(SAID, &Asking::default());
         assert_eq!(result, (UNTIDIED.into(), Some(Problem::NoKey)));
     }
 
@@ -361,7 +394,14 @@ mod tests {
 
     fn answer(status: u16, reply: String, text: &str) -> Result<String, Problem> {
         let (address, _received) = fake_groq(status, reply);
-        ask(&address, LIMIT, text, "made-up-key", &[])
+        ask(
+            &address,
+            LIMIT,
+            text,
+            "made-up-key",
+            &[],
+            &Asking::default(),
+        )
     }
 
     #[test]
@@ -369,7 +409,14 @@ mod tests {
         let text = "Say \"hi\" to C:\\new\\table,\nthen\ttab \\\" 🎉 你好，世界 [[1]]";
         let key = format!("made-up-\"key\\{}", std::process::id());
         let (address, received) = fake_groq(200, reply("stop", text));
-        let tidied = ask(&address, LIMIT, text, &key, &["Claude Code", "Yu \"Q\""]);
+        let tidied = ask(
+            &address,
+            LIMIT,
+            text,
+            &key,
+            &["Claude Code", "Yu \"Q\""],
+            &Asking::default(),
+        );
         let received = received.recv_timeout(LIMIT).unwrap();
 
         assert_eq!(tidied.as_deref(), Ok(text));
@@ -400,8 +447,37 @@ mod tests {
     fn a_server_that_never_answers_is_slow() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
-        let result = ask(&address, Duration::from_millis(300), "hello", "k", &[]);
+        let result = ask(
+            &address,
+            Duration::from_millis(300),
+            "hello",
+            "k",
+            &[],
+            &Asking::default(),
+        );
         assert_eq!(result, Err(Problem::Slow));
+    }
+
+    #[test]
+    fn quitting_stops_the_wait_for_groq_and_nothing_more_is_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asking = Asking::default();
+        let ask = || ask(&address, LIMIT, "hello", "k", &[], &asking);
+        thread::scope(|scope| {
+            let quit = scope.spawn(|| {
+                let connection = listener.accept().unwrap();
+                asking.stop();
+                connection
+            });
+            let started = Instant::now();
+            assert_eq!(ask(), Err(Problem::Failed));
+            assert!(started.elapsed() < LIMIT / 2);
+            quit.join().unwrap();
+        });
+        assert_eq!(ask(), Err(Problem::Failed));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
     }
 
     #[test]
@@ -409,7 +485,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let result = ask(&address, LIMIT, "hello", "k", &[]);
+        let result = ask(&address, LIMIT, "hello", "k", &[], &Asking::default());
         assert_eq!(result, Err(Problem::Offline));
     }
 
