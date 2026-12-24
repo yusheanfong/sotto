@@ -1,11 +1,13 @@
 //! Sotto: hold a key, talk, let go, and the words land at the cursor.
 mod audio;
 mod hotkey;
+mod key;
 mod models;
 mod paste;
 mod pill;
 mod speech;
 mod store;
+mod tidy;
 mod window;
 
 use block2::RcBlock;
